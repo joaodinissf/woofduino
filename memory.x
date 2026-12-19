@@ -36,8 +36,10 @@ SECTIONS {
 
 } INSERT AFTER .vector_table;
 
-/* move .text to start /after/ the boot info */
-_stext = ADDR(.start_block) + SIZEOF(.start_block);
+/* move .text to start /after/ the boot info.
+ * Aligned to 8 bytes: cortex-m-rt 0.7.7+ no longer aligns an explicitly
+ * overridden _stext, and .text requires 8-byte alignment. */
+_stext = (ADDR(.start_block) + SIZEOF(.start_block) + 7) & ~7;
 
 SECTIONS {
     /* ### Picotool 'Binary Info' Entries
@@ -57,6 +59,24 @@ SECTIONS {
         __bi_entries_end = .;
     } > FLASH
 } INSERT AFTER .text;
+
+SECTIONS {
+    /* M1: capture the heap/stack boundary symbols while the location counter
+     * is still in RAM. The .end_block insertion below moves it to flash
+     * before cortex-m-rt's PROVIDE(__sheap)/PROVIDE(_stack_end) defaults are
+     * evaluated, which resolved both symbols into flash. This empty NOLOAD
+     * section consumes no memory; these explicit definitions override the
+     * later PROVIDE defaults. */
+    .stack_heap_bounds (NOLOAD) : ALIGN(8)
+    {
+        __sheap = .;
+        _stack_end = .;
+    } > RAM
+} INSERT AFTER .uninit;
+
+ASSERT(__sheap >= ORIGIN(RAM), "heap start below RAM")
+ASSERT(__sheap <= ORIGIN(RAM) + LENGTH(RAM), "heap start above RAM")
+ASSERT(_stack_start >= _stack_end, "stack overlaps heap")
 
 SECTIONS {
     /* ### Boot ROM extra info
