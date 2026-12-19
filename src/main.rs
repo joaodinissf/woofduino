@@ -10,7 +10,7 @@ mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
 
-use cyw43::Control;
+use cyw43::{aligned_bytes, Control};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
@@ -18,6 +18,7 @@ use embassy_net::dns::DnsSocket;
 use embassy_net::tcp::client::{TcpClient, TcpClientState};
 use embassy_net::{Config, Stack, StackResources};
 use embassy_rp::bind_interrupts;
+use embassy_rp::dma;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, PIO0};
 use embassy_rp::pio::{InterruptHandler, Pio};
@@ -43,11 +44,12 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => InterruptHandler<PIO0>;
+    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
 });
 
 #[embassy_executor::task]
 async fn cyw43_task(
-    runner: cyw43::Runner<'static, Output<'static>, PioSpi<'static, PIO0, 0, DMA_CH0>>,
+    runner: cyw43::Runner<'static, cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>>,
 ) -> ! {
     runner.run().await
 }
@@ -60,8 +62,16 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
-    let fw = include_bytes!("../cyw43-firmware/43439A0.bin");
-    let clm = include_bytes!("../cyw43-firmware/43439A0_clm.bin");
+    let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
+    let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
+
+    // cyw43 0.7 requires an nvram blob (support was added for LWB+/CYW4373
+    // modules). The 43439 worked without nvram in cyw43 <= 0.6, so pass an
+    // empty aligned slice here. If WiFi init fails on hardware, replace this
+    // with aligned_bytes! of the real nvram blob from the embassy repo's
+    // cyw43-firmware/ directory.
+    static NVRAM_ARR: [u8; 0] = [];
+    static NVRAM: &cyw43::Aligned<cyw43::A4, [u8]> = &cyw43::Aligned(NVRAM_ARR);
 
     // To make flashing faster for development, you may want to flash the firmwares independently
     // at hardcoded addresses, instead of baking them into the program with `include_bytes!`:
@@ -83,13 +93,13 @@ async fn main(spawner: Spawner) {
         cs,
         p.PIN_24,
         p.PIN_29,
-        p.DMA_CH0,
+        dma::Channel::new(p.DMA_CH0, Irqs),
     );
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
-    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw).await;
-    unwrap!(spawner.spawn(cyw43_task(runner)));
+    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw, NVRAM).await;
+    spawner.spawn(unwrap!(cyw43_task(runner)));
 
     control.init(clm).await;
     control
@@ -112,7 +122,7 @@ async fn main(spawner: Spawner) {
     static STACK_REF: StaticCell<Stack> = StaticCell::new();
     let stack_ref = STACK_REF.init(stack);
 
-    unwrap!(spawner.spawn(net_task(runner)));
+    spawner.spawn(unwrap!(net_task(runner)));
 
     woofduino(&mut control, stack_ref).await;
 }
@@ -125,8 +135,10 @@ async fn send_telegram_message(stack: &Stack<'_>) -> Result<(), &'static str> {
     let message = config::TELEGRAM_MESSAGE;
 
     // Create TLS buffers (these need to be large enough for TLS handshake)
-    static mut TLS_READ_BUF: [u8; 16384] = [0; 16384];
-    static mut TLS_WRITE_BUF: [u8; 16384] = [0; 16384];
+    static TLS_READ_BUF: StaticCell<[u8; 16384]> = StaticCell::new();
+    static TLS_WRITE_BUF: StaticCell<[u8; 16384]> = StaticCell::new();
+    let tls_read_buf = TLS_READ_BUF.init([0; 16384]);
+    let tls_write_buf = TLS_WRITE_BUF.init([0; 16384]);
 
     // Create HTTP client buffers
     let mut rx_buffer = [0; 4096];
@@ -141,8 +153,8 @@ async fn send_telegram_message(stack: &Stack<'_>) -> Result<(), &'static str> {
     // In production, you should verify certificates properly
     let tls_config = TlsConfig::new(
         0x0123_4567_89ab_cdef, // seed for RNG
-        unsafe { &mut TLS_READ_BUF },
-        unsafe { &mut TLS_WRITE_BUF },
+        tls_read_buf,
+        tls_write_buf,
         TlsVerify::None,
     );
 
@@ -168,30 +180,31 @@ async fn send_telegram_message(stack: &Stack<'_>) -> Result<(), &'static str> {
     info!("Sending HTTPS POST request to Telegram...");
 
     // Create and send the request
-    let mut request = client
+    const HEADERS: &[(&str, &str)] = &[("Content-Type", "application/x-www-form-urlencoded")];
+    let request = client
         .request(Method::POST, &url)
         .await
         .map_err(|_| "Failed to create request")?;
+    let mut request = request.body(body.as_bytes()).headers(HEADERS);
 
     let response = request
-        .body(body.as_bytes())
-        .content_type(reqwless::headers::ContentType::FormUrlEncoded)
         .send(&mut rx_buffer)
         .await
         .map_err(|_| "Failed to send request")?;
 
     info!("Response status: {}", response.status.0);
 
-    // Read response body
+    // Read response body (separate buffer: the response borrows rx_buffer)
+    let mut body_buffer = [0; 4096];
     let body_len = response
         .body()
         .reader()
-        .read_to_end(&mut rx_buffer)
+        .read_to_end(&mut body_buffer)
         .await
         .map_err(|_| "Failed to read response")?;
 
     // Check if response contains "ok":true
-    if let Ok(response_str) = core::str::from_utf8(&rx_buffer[..body_len]) {
+    if let Ok(response_str) = core::str::from_utf8(&body_buffer[..body_len]) {
         info!("Response: {}", response_str);
         if response_str.contains("\"ok\":true") {
             return Ok(());
@@ -232,7 +245,7 @@ async fn woofduino(control: &mut Control<'_>, stack: &'static Stack<'static>) {
                 break;
             }
             Err(e) => {
-                warn!("join failed with status: {}", e.status);
+                warn!("join failed: {:?}", e);
                 retry_count += 1;
                 if retry_count >= MAX_RETRIES {
                     warn!("Failed to connect after {} attempts", MAX_RETRIES);

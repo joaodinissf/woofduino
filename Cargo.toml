@@ -4,31 +4,34 @@ version = "0.1.0"
 edition = "2024"
 
 [build-dependencies]
-toml = "0.8"
+toml = "1.2"
 
 [dependencies]
 # Core Embassy dependencies
-embassy-executor = { version = "0.9.0", features = ["arch-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
-embassy-time = { version = "0.5.0", features = ["defmt", "defmt-timestamp-uptime"] }
-embassy-rp = { version = "0.8.0", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp235xa", "binary-info"] }
-embassy-net = { version = "0.7.1", features = ["defmt", "tcp", "dhcpv4", "dns"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-time = { version = "0.5.2", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-rp = { version = "0.10.0", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp235xa", "binary-info"] }
+embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "dhcpv4", "dns"] }
 
 # WiFi support
-cyw43 = { version = "0.5.0", features = ["defmt", "firmware-logs"] }
-cyw43-pio = { version = "0.8.0", features = ["defmt"] }
+cyw43 = { version = "0.7.0", features = ["defmt", "firmware-logs"] }
+cyw43-pio = { version = "0.10.0", features = ["defmt"] }
 
 # Debugging
-defmt = "1.0.1"
-defmt-rtt = "1.0.0"
+defmt = "1.2.0"
+defmt-rtt = "1.3.1"
 panic-probe = { version = "1.0.0", features = ["print-defmt"] }
 
 # Core embedded dependencies
-cortex-m = { version = "0.7.6", features = ["inline-asm"] }
-cortex-m-rt = "0.7.0"
-critical-section = "1.1"
+cortex-m = { version = "0.7.10", features = ["inline-asm"] }
+cortex-m-rt = "0.7.7"
+critical-section = "1.2"
 static_cell = "2.1"
 heapless = "0.9"
 
 # HTTPS support
-reqwless = { version = "0.13", default-features = false, features = ["embedded-tls", "defmt"] }
-embedded-tls = { version = "0.17", default-features = false, features = ["defmt"] }
+reqwless = { version = "0.14", default-features = false, features = ["embedded-tls", "defmt"] }
+# Workaround: embedded-tls 0.18.0 (pulled in by reqwless 0.14) uses der's
+# SequenceOf/SetOf without enabling der's "heapless" feature (fixed in 0.19.0).
+# Enabling it here unifies the feature across the graph so 0.18.0 compiles.
+der = { version = "0.8", features = ["heapless"] }

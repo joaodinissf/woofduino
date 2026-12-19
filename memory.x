@@ -36,8 +36,10 @@ SECTIONS {
 
 } INSERT AFTER .vector_table;
 
-/* move .text to start /after/ the boot info */
-_stext = ADDR(.start_block) + SIZEOF(.start_block);
+/* move .text to start /after/ the boot info.
+ * Aligned to 8 bytes: cortex-m-rt 0.7.7+ no longer aligns an explicitly
+ * overridden _stext, and .text requires 8-byte alignment. */
+_stext = (ADDR(.start_block) + SIZEOF(.start_block) + 7) & ~7;
 
 SECTIONS {
     /* ### Picotool 'Binary Info' Entries
