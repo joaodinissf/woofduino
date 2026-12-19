@@ -1,0 +1,178 @@
+# Configuration Setup
+
+This project uses configuration files to manage sensitive credentials like WiFi passwords and Telegram bot tokens. **Never commit the actual config files with real credentials to version control.**
+
+## Rust Configuration
+
+### Setup Steps
+
+1. **Copy the template file:**
+
+   ```bash
+   cp config.template.toml config.toml
+   ```
+
+2. **Edit `config.toml` with your credentials:**
+
+   ```toml
+   [wifi]
+   ssid = "YOUR_WIFI_SSID"
+   password = "YOUR_WIFI_PASSWORD"
+
+   [telegram]
+   bot_token = "YOUR_BOT_TOKEN"
+   chat_id = "YOUR_CHAT_ID"
+   message = "PicoWoof!"
+   ```
+
+3. **Install the ARM target and build the project:**
+
+   ```bash
+   rustup target add thumbv8m.main-none-eabihf
+   cargo build --release
+   ```
+
+   The committed `.cargo/config.toml` sets `build.target = "thumbv8m.main-none-eabihf"`, so a plain `cargo build --release` cross-compiles for the Pico 2 W in a clean clone — no `--target` flag needed.
+
+The build script (`build.rs`) will automatically read `config.toml` at compile time and generate Rust constants that are embedded into the binary. It also validates the configuration at build time (SSID ≤ 32 bytes, password ≤ 64 bytes, token/chat ID/message length limits) and fails with a sanitized error that never echoes your credential values.
+
+### Local Cargo Configuration (optional)
+
+The committed `.cargo/config.toml` optionally includes a gitignored local file for personal settings:
+
+```toml
+include = [
+    { path = "config.local.toml", optional = true },
+]
+
+[build]
+target = "thumbv8m.main-none-eabihf"
+```
+
+To use it, copy the committed template and fill in your own settings:
+
+```bash
+cp .cargo/config.local.example.toml .cargo/config.local.toml
+```
+
+`.cargo/config.local.toml` is gitignored (requires Cargo 1.93+ for native config includes). Typical contents — a flash runner and log level:
+
+```toml
+[target."thumbv8m.main-none-eabihf"]
+runner = "picotool load -u -v -x -t elf"
+
+[env]
+DEFMT_LOG = "warn,woofduino=debug"
+```
+
+With a `runner` configured, `cargo run --release` flashes the board. The compiled firmware file is `target/thumbv8m.main-none-eabihf/release/woofduino` — **no `.elf` extension**.
+
+Alternatives that need no local file:
+- Environment variables: `CARGO_TARGET_THUMBV8M_MAIN_NONE_EABIHF_RUNNER` and `DEFMT_LOG`
+- Explicit flash command:
+
+  ```bash
+  picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/woofduino
+  ```
+
+### How It Works
+
+- The `config.toml` file is **gitignored** and won't be committed
+- At build time, `build.rs` reads the config and generates constants
+- The constants are included in `main.rs` via the `config` module
+- Your credentials are compiled into the binary but never stored in version control
+
+## MicroPython Configuration
+
+### Setup Steps
+
+1. **Copy the template file:**
+
+   ```bash
+   cp micropython/config.template.py micropython/config.py
+   ```
+
+2. **Edit `micropython/config.py` with your credentials — keep every other template line:**
+
+   ```python
+   WIFI_SSID = "YOUR_WIFI_SSID"
+   WIFI_PASSWORD = "YOUR_WIFI_PASSWORD"
+   TELEGRAM_BOT_TOKEN = "YOUR_BOT_TOKEN"
+   TELEGRAM_CHAT_ID = "YOUR_CHAT_ID"
+   ```
+
+   `main.py` imports **all** of the following from `config.py`, so the complete file must be uploaded to the device (timing constants are evaluated when functions are defined):
+
+   ```python
+   WIFI_SSID, WIFI_PASSWORD,
+   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_MESSAGE,
+   DELAY_SHORT, DELAY_LONG, ERROR_BLINK_DELAY,
+   WIFI_RETRY_DELAY, MAX_WIFI_RETRIES,
+   WIFI_CONNECT_TIMEOUT_MS, HTTPS_TIMEOUT_S
+   ```
+
+3. **The `main.py` script imports from `config.py`:**
+
+   ```python
+   from config import WIFI_SSID, WIFI_PASSWORD, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+   ```
+
+## Getting Telegram Credentials
+
+1. **Get Bot Token:**
+   - Open Telegram and search for `@BotFather`
+   - Send `/newbot` and follow the instructions
+   - Copy the bot token provided
+
+2. **Get Chat ID:**
+   - Send a message to your bot
+   - Visit: `https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates`
+   - Look for the `"chat":{"id":` field in the JSON response
+
+## TLS Certificate Verification
+
+Both implementations verify the Telegram API certificate against a pinned root CA instead of accepting any certificate:
+
+- **Rust:** `TlsVerify::Certificate` with the DER root CA in `certs/telegram_root_ca.der` (Go Daddy Root Certificate Authority - G2, SHA256 fingerprint `45:14:0B:32:47:EB:9C:C8:C5:B4:F0:D7:B5:30:91:F7:32:92:08:9E:6E:5A:63:E2:74:9D:D3:AC:A9:19:8E:DA`). The certificate chain and hostname (`api.telegram.org`) are verified. Limitation: the TLS provider runs without a clock (`NoClock`), so certificate **validity dates are not checked** — chain and hostname verification still apply.
+- **MicroPython:** `ussl.SSLContext(PROTOCOL_TLS_CLIENT)` with `CERT_REQUIRED` and the same CA file (`ca.der`) uploaded to the device, plus `server_hostname="api.telegram.org"`. Certificate **dates are checked**, so the RTC must be set — `main.py` synchronizes it via `ntptime` before sending (NTP requires internet access, which exists at that point).
+
+If Telegram ever rotates its certificate chain to a different root CA, update `certs/telegram_root_ca.der` (Rust) and the on-device `ca.der` (MicroPython) accordingly.
+
+## Security Notes
+
+⚠️ **IMPORTANT:**
+
+- Never commit `config.toml` or `config.py` files with real credentials
+- Both files are in `.gitignore` to prevent accidental commits
+- If you accidentally commit credentials, you should:
+  1. Revoke/regenerate the exposed credentials immediately
+  2. Remove them from git history using tools like `git filter-branch` or `BFG Repo-Cleaner`
+
+### Credential exposure outside Git
+
+Git ignore rules only cover ordinary Git staging. Credentials can also leak through:
+
+- **Build artifacts:** the generated `OUT_DIR/config.rs`, and the compiled ELF/UF2 images, contain your credentials in recoverable form
+- **Device flash and backups:** the flashed firmware and any flash dumps/backups contain them
+- **MicroPython filesystem:** `config.py` on the device is readable by anything with REPL/file access
+- **Browser history:** the token-bearing URL `https://api.telegram.org/bot<TOKEN>/...` (e.g. when getting your chat ID) can remain in browser history — prefer a local client or clear history afterwards
+
+Treat configured binaries, device backups and logs as sensitive: keep them out of shared releases, issue trackers and CI logs, and rotate credentials (WiFi password, bot token via `@BotFather`) after any unintended exposure.
+
+## Files in This Repository
+
+✅ **Committed (safe):**
+
+- `config.template.toml` - Template with placeholders
+- `micropython/config.template.py` - Template with placeholders
+- `.cargo/config.toml` - Target selection + optional local include (no secrets)
+- `.cargo/config.local.example.toml` - Template for personal Cargo settings
+- `certs/telegram_root_ca.der` - Public root CA certificate (not a secret)
+- `cyw43-firmware/` - Public CYW43439 firmware/NVRAM blobs
+- `.gitignore` - Includes config files
+
+❌ **Not Committed (contains secrets or personal settings):**
+
+- `config.toml` - Your actual Rust credentials
+- `micropython/config.py` - Your actual MicroPython credentials
+- `.cargo/config.local.toml` - Your personal runner/log settings (gitignored)
