@@ -19,3 +19,20 @@ target
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+
+# Added by cargo
+
+/target
+
+# Configuration files with secrets
+/config.toml
+
+# Prebuilt firmware images (download from micropython.org)
+*.uf2
+
+# Local Cargo configuration (machine-specific; see .cargo/config.local.example.toml)
+.cargo/config.local.toml
+
+# Python bytecode cache
+__pycache__/

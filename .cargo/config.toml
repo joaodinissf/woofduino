@@ -1,0 +1,6 @@
+include = [
+    { path = "config.local.toml", optional = true },
+]
+
+[build]
+target = "thumbv8m.main-none-eabihf"
