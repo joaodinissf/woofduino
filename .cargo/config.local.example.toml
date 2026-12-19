@@ -1,0 +1,19 @@
+# Example local Cargo configuration for woofduino.
+#
+# Copy this file to config.local.toml (same directory) and adapt it to your
+# machine. config.local.toml is gitignored — never commit personal settings.
+# The committed config.toml includes it with `optional = true`, so builds
+# work both with and without this file (Cargo >= 1.93 native config includes).
+
+[target."thumbv8m.main-none-eabihf"]
+# Runner used by `cargo run` for this target. Adapt to your setup
+# (probe-rs, elf2uf2-rs, ...). The compiled firmware file has NO .elf
+# extension: target/thumbv8m.main-none-eabihf/release/woofduino
+runner = "picotool load -u -v -x -t elf"
+
+[env]
+# defmt log filter: dependencies at "warn", this crate at "debug".
+# Deliberately NOT global "debug": dependency debug logs (cyw43 buffers)
+# can contain the WiFi passphrase. "warn,woofduino=debug" keeps our own
+# logs verbose while silencing dependency debug output.
+DEFMT_LOG = "warn,woofduino=debug"

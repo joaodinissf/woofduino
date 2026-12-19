@@ -1,0 +1,12 @@
+# WoofDuino Configuration Template
+# Copy this file to config.toml and fill in your actual credentials
+# The config.toml file is gitignored
+
+[wifi]
+ssid = "YOUR_WIFI_SSID_HERE"
+password = "YOUR_WIFI_PASSWORD_HERE"
+
+[telegram]
+bot_token = "YOUR_BOT_TOKEN_HERE"
+chat_id = "YOUR_CHAT_ID_HERE"
+message = "PicoWoof!"
