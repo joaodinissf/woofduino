@@ -26,4 +26,8 @@ target
 /target
 
 # Configuration files with secrets
+micropython/config.py
 config.toml
+
+# Prebuilt firmware images (download from micropython.org)
+*.uf2
