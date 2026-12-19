@@ -1,6 +1,8 @@
-//! This example tests the RP Pico 2 W onboard LED.
+//! WoofDuino — Raspberry Pi Pico 2 W WiFi + Telegram notifier (Rust/Embassy).
 //!
-//! It does not work with the RP Pico 2 board. See `blinky.rs`.
+//! Connects to WiFi, sends a Telegram message over HTTPS, and blinks the
+//! onboard LED to show progress. The MicroPython equivalent lives in
+//! `micropython/`.
 
 #![no_std]
 #![no_main]
@@ -10,7 +12,9 @@ mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
 
-use cyw43::Control;
+mod telegram_util;
+
+use cyw43::{aligned_bytes, Control};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
@@ -18,24 +22,42 @@ use embassy_net::dns::DnsSocket;
 use embassy_net::tcp::client::{TcpClient, TcpClientState};
 use embassy_net::{Config, Stack, StackResources};
 use embassy_rp::bind_interrupts;
+use embassy_rp::dma;
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, PIO0};
+use embassy_rp::peripherals::{DMA_CH0, PIO0, TRNG};
 use embassy_rp::pio::{InterruptHandler, Pio};
-use embassy_time::{Duration, Timer};
+use embassy_rp::trng::{Config as TrngConfig, Trng};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use reqwless::client::{HttpClient, TlsConfig, TlsVerify};
 use reqwless::request::{Method, RequestBuilder};
-use static_cell::StaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
+use telegram_util::{Buf, json_escape_into, telegram_ok};
 use {defmt_rtt as _, panic_probe as _};
 
-// Program metadata for `picotool info`.
-// This isn't needed, but it's recommended to have these minimal entries.
+// H2: bounded waits so a missing AP / DHCP server / hung peer always ends in
+// the error state instead of hanging forever.
+const WIFI_JOIN_TIMEOUT_S: u64 = 20;
+const DHCP_TIMEOUT_S: u64 = 30;
+const HTTPS_TIMEOUT_S: u64 = 30;
+// L1: dedicated rapid error pattern, distinct from the 1s stage blink.
+const ERROR_BLINK_MS: u64 = 125;
+// M7: embedded-tls's record reader recommends >= 16,640 bytes for the
+// receive buffer; a legal large record must not return InsufficientSpace.
+const TLS_BUF_SIZE: usize = 16_640;
+const RX_BUF_SIZE: usize = 4096;
+const BODY_BUF_SIZE: usize = 4096;
+const URL_BUF_SIZE: usize = 128;
+// M3/M6: JSON request body buffer; build.rs validates that the escaped
+// chat_id + message always fit.
+const BODY_JSON_SIZE: usize = 1024;
+
+// Program metadata for `picotool info` (L3: identify the actual project).
 #[unsafe(link_section = ".bi_entries")]
 #[used]
 pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
-    embassy_rp::binary_info::rp_program_name!(c"Blinky Example"),
+    embassy_rp::binary_info::rp_program_name!(c"WoofDuino"),
     embassy_rp::binary_info::rp_program_description!(
-        c"This example tests the RP Pico 2 W's onboard LED, connected to GPIO 0 of the cyw43 \
-        (WiFi chip) via PIO 0 over the SPI bus."
+        c"WoofDuino: joins WiFi and sends a Telegram message; the onboard LED shows progress."
     ),
     embassy_rp::binary_info::rp_cargo_version!(),
     embassy_rp::binary_info::rp_program_build_attribute!(),
@@ -43,11 +65,14 @@ pub static PICOTOOL_ENTRIES: [embassy_rp::binary_info::EntryAddr; 4] = [
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => InterruptHandler<PIO0>;
+    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
+    // C1: hardware TRNG interrupt for security-critical randomness.
+    TRNG_IRQ => embassy_rp::trng::InterruptHandler<TRNG>;
 });
 
 #[embassy_executor::task]
 async fn cyw43_task(
-    runner: cyw43::Runner<'static, Output<'static>, PioSpi<'static, PIO0, 0, DMA_CH0>>,
+    runner: cyw43::Runner<'static, cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>>,
 ) -> ! {
     runner.run().await
 }
@@ -57,18 +82,67 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
     runner.run().await
 }
 
+/// Reusable HTTPS/TLS resources, initialized exactly once at startup (M8).
+/// Calling send_telegram_message again reborrows these instead of
+/// re-initializing StaticCells (which would panic). Large buffers use
+/// ConstStaticCell so they are constructed directly in static memory
+/// instead of as multi-KB stack temporaries.
+struct TelegramCtx {
+    tls_read: &'static mut [u8],
+    tls_write: &'static mut [u8],
+    client_state: &'static mut TcpClientState<1, 1024, 1024>,
+    rx_buf: &'static mut [u8; RX_BUF_SIZE],
+    body_buf: &'static mut [u8; BODY_BUF_SIZE],
+    tls_seed: u64,
+}
+
+impl TelegramCtx {
+    fn new(tls_seed: u64) -> Self {
+        static TLS_READ: ConstStaticCell<[u8; TLS_BUF_SIZE]> = ConstStaticCell::new([0; TLS_BUF_SIZE]);
+        static TLS_WRITE: ConstStaticCell<[u8; TLS_BUF_SIZE]> = ConstStaticCell::new([0; TLS_BUF_SIZE]);
+        static CLIENT_STATE: ConstStaticCell<TcpClientState<1, 1024, 1024>> =
+            ConstStaticCell::new(TcpClientState::new());
+        static RX_BUF: ConstStaticCell<[u8; RX_BUF_SIZE]> = ConstStaticCell::new([0; RX_BUF_SIZE]);
+        static BODY_BUF: ConstStaticCell<[u8; BODY_BUF_SIZE]> = ConstStaticCell::new([0; BODY_BUF_SIZE]);
+        Self {
+            tls_read: TLS_READ.take(),
+            tls_write: TLS_WRITE.take(),
+            client_state: CLIENT_STATE.take(),
+            rx_buf: RX_BUF.take(),
+            body_buf: BODY_BUF.take(),
+            tls_seed,
+        }
+    }
+}
+
+#[derive(defmt::Format)]
+enum TelegramError {
+    Timeout,
+    Http(u16),
+    Capacity,
+    Rejected,
+    Transport,
+    Encode,
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
-    let fw = include_bytes!("../cyw43-firmware/43439A0.bin");
-    let clm = include_bytes!("../cyw43-firmware/43439A0_clm.bin");
 
-    // To make flashing faster for development, you may want to flash the firmwares independently
-    // at hardcoded addresses, instead of baking them into the program with `include_bytes!`:
-    //     probe-rs download ../../cyw43-firmware/43439A0.bin --binary-format bin --chip RP235x --base-address 0x10100000
-    //     probe-rs download ../../cyw43-firmware/43439A0_clm.bin --binary-format bin --chip RP235x --base-address 0x10140000
-    //let fw = unsafe { core::slice::from_raw_parts(0x10100000 as *const u8, 230321) };
-    //let clm = unsafe { core::slice::from_raw_parts(0x10140000 as *const u8, 4752) };
+    // C1: draw all security-critical randomness from the RP2350 hardware
+    // TRNG — identical boots must not reproduce handshake randomness or
+    // network source-port selection. Independent draws for the network
+    // stack and TLS. (The locked reqwless only accepts a 64-bit TLS seed;
+    // a full-strength seed interface is not available in this version.)
+    let mut trng = Trng::new(p.TRNG, Irqs, TrngConfig::default());
+    let net_seed = trng.blocking_next_u64();
+    let tls_seed = trng.blocking_next_u64();
+
+    let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
+    let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
+    // H1: cyw43 0.7 writes the supplied NVRAM into chip RAM at startup and
+    // has no built-in fallback — the real board NVRAM is mandatory.
+    let nvram = aligned_bytes!("../cyw43-firmware/nvram_rp2040.bin");
 
     let pwr = Output::new(p.PIN_23, Level::Low);
     let cs = Output::new(p.PIN_25, Level::High);
@@ -83,125 +157,159 @@ async fn main(spawner: Spawner) {
         cs,
         p.PIN_24,
         p.PIN_29,
-        p.DMA_CH0,
+        dma::Channel::new(p.DMA_CH0, Irqs),
     );
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
-    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw).await;
-    unwrap!(spawner.spawn(cyw43_task(runner)));
+    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw, nvram).await;
+    spawner.spawn(unwrap!(cyw43_task(runner)));
 
     control.init(clm).await;
     control
         .set_power_management(cyw43::PowerManagementMode::PowerSave)
         .await;
 
-    // Init network stack
+    // Init network stack (C1: TRNG-derived seed)
     let config = Config::dhcpv4(Default::default());
-
-    let seed = 0x0123_4567_89ab_cdef; // Use a better seed in production
 
     static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
         net_device,
         config,
         RESOURCES.init(StackResources::new()),
-        seed,
+        net_seed,
     );
 
     static STACK_REF: StaticCell<Stack> = StaticCell::new();
     let stack_ref = STACK_REF.init(stack);
 
-    unwrap!(spawner.spawn(net_task(runner)));
+    spawner.spawn(unwrap!(net_task(runner)));
 
-    woofduino(&mut control, stack_ref).await;
+    // M8: reusable Telegram resources, initialized once.
+    let mut telegram = TelegramCtx::new(tls_seed);
+
+    woofduino(&mut control, stack_ref, &mut telegram).await;
 }
 
-async fn send_telegram_message(stack: &Stack<'_>) -> Result<(), &'static str> {
-    use core::fmt::Write as FmtWrite;
+async fn send_telegram_message(
+    stack: &Stack<'_>,
+    ctx: &mut TelegramCtx,
+) -> Result<(), TelegramError> {
+    let TelegramCtx {
+        tls_read,
+        tls_write,
+        client_state,
+        rx_buf,
+        body_buf,
+        tls_seed,
+    } = ctx;
 
-    let bot_key = config::TELEGRAM_BOT_TOKEN;
-    let chat_id = config::TELEGRAM_CHAT_ID;
-    let message = config::TELEGRAM_MESSAGE;
-
-    // Create TLS buffers (these need to be large enough for TLS handshake)
-    static mut TLS_READ_BUF: [u8; 16384] = [0; 16384];
-    static mut TLS_WRITE_BUF: [u8; 16384] = [0; 16384];
-
-    // Create HTTP client buffers
-    let mut rx_buffer = [0; 4096];
-
-    // Create TCP and DNS clients
-    static CLIENT_STATE: StaticCell<TcpClientState<1, 1024, 1024>> = StaticCell::new();
-    let client_state = CLIENT_STATE.init(TcpClientState::<1, 1024, 1024>::new());
-    let tcp_client = TcpClient::new(*stack, client_state);
-    let dns_socket = DnsSocket::new(*stack);
-
-    // Configure TLS with no certificate verification (for simplicity)
-    // In production, you should verify certificates properly
+    // C2: authenticate Telegram — verify the certificate chain against the
+    // embedded Go Daddy Root CA G2 and match the hostname. LIMITATION: the
+    // locked reqwless provider uses NoClock, so certificate validity DATES
+    // are not checked (chain + hostname are). See CONFIG_SETUP.md.
     let tls_config = TlsConfig::new(
-        0x0123_4567_89ab_cdef, // seed for RNG
-        unsafe { &mut TLS_READ_BUF },
-        unsafe { &mut TLS_WRITE_BUF },
-        TlsVerify::None,
+        *tls_seed,
+        &mut **tls_read,
+        &mut **tls_write,
+        TlsVerify::Certificate {
+            ca: include_bytes!("../certs/telegram_root_ca.der"),
+            cert: None,
+            key: None,
+        },
     );
 
-    // Create HTTP client with TLS
+    let tcp_client = TcpClient::new(*stack, &mut **client_state);
+    let dns_socket = DnsSocket::new(*stack);
     let mut client = HttpClient::new_with_tls(&tcp_client, &dns_socket, tls_config);
 
-    // Build the request URL
-    let mut url = heapless::String::<256>::new();
-    FmtWrite::write_fmt(
-        &mut url,
-        format_args!("https://api.telegram.org/bot{}/sendMessage", bot_key),
-    )
-    .map_err(|_| "URL format error")?;
+    let mut url = Buf::<URL_BUF_SIZE>::new();
+    url.push_str("https://api.telegram.org/bot")
+        .map_err(|_| TelegramError::Capacity)?;
+    url.push_str(config::TELEGRAM_BOT_TOKEN)
+        .map_err(|_| TelegramError::Capacity)?;
+    url.push_str("/sendMessage")
+        .map_err(|_| TelegramError::Capacity)?;
 
-    // Build the request body
-    let mut body = heapless::String::<256>::new();
-    FmtWrite::write_fmt(
-        &mut body,
-        format_args!("chat_id={}&text={}", chat_id, message),
-    )
-    .map_err(|_| "Body format error")?;
+    // M3: JSON body with proper escaping (sizes validated at build time, M6).
+    let mut body = Buf::<BODY_JSON_SIZE>::new();
+    body.push_str("{\"chat_id\":\"")
+        .map_err(|_| TelegramError::Capacity)?;
+    json_escape_into(&mut body, config::TELEGRAM_CHAT_ID).map_err(|_| TelegramError::Encode)?;
+    body.push_str("\",\"text\":\"")
+        .map_err(|_| TelegramError::Capacity)?;
+    json_escape_into(&mut body, config::TELEGRAM_MESSAGE).map_err(|_| TelegramError::Encode)?;
+    body.push_str("\"}").map_err(|_| TelegramError::Capacity)?;
 
     info!("Sending HTTPS POST request to Telegram...");
 
-    // Create and send the request
-    let mut request = client
-        .request(Method::POST, &url)
-        .await
-        .map_err(|_| "Failed to create request")?;
+    // H2: bound the complete HTTPS operation. NOTE: a timeout after the POST
+    // was sent leaves delivery uncertain — we never auto-retry the POST.
+    let result = with_timeout(Duration::from_secs(HTTPS_TIMEOUT_S), async {
+        let request = client
+            .request(Method::POST, url.as_str())
+            .await
+            .map_err(|_| TelegramError::Transport)?;
+        let mut request = request
+            .body(body.as_bytes())
+            .headers(&[("Content-Type", "application/json")]);
+        let response = request
+            .send(&mut **rx_buf)
+            .await
+            .map_err(|_| TelegramError::Transport)?;
 
-    let response = request
-        .body(body.as_bytes())
-        .content_type(reqwless::headers::ContentType::FormUrlEncoded)
-        .send(&mut rx_buffer)
-        .await
-        .map_err(|_| "Failed to send request")?;
+        let status = response.status.0;
+        // H3: log the status only — never dump response bodies (they can
+        // echo request data) to the device log.
+        info!("Telegram HTTP status: {}", status);
 
-    info!("Response status: {}", response.status.0);
-
-    // Read response body
-    let body_len = response
-        .body()
-        .reader()
-        .read_to_end(&mut rx_buffer)
-        .await
-        .map_err(|_| "Failed to read response")?;
-
-    // Check if response contains "ok":true
-    if let Ok(response_str) = core::str::from_utf8(&rx_buffer[..body_len]) {
-        info!("Response: {}", response_str);
-        if response_str.contains("\"ok\":true") {
-            return Ok(());
+        // M4: require a successful HTTP status before looking at the body.
+        if !(200..300).contains(&status) {
+            return Err(TelegramError::Http(status));
         }
-    }
 
-    Err("Invalid response from Telegram")
+        // M7: bounded response — reject oversized bodies BEFORE reading so a
+        // capacity error is distinguishable from a Telegram rejection.
+        if let Some(len) = response.content_length {
+            if len > body_buf.len() {
+                warn!("Telegram response too large: {} bytes", len);
+                return Err(TelegramError::Capacity);
+            }
+        }
+
+        let body_len = response
+            .body()
+            .reader()
+            .read_to_end(&mut **body_buf)
+            .await
+            .map_err(|_| TelegramError::Capacity)?;
+        let body_str =
+            core::str::from_utf8(&body_buf[..body_len]).map_err(|_| TelegramError::Transport)?;
+
+        // M4: top-level boolean ok:true (whitespace-tolerant, nested fields
+        // and lookalikes rejected — see telegram_util tests).
+        if telegram_ok(body_str) {
+            info!("Telegram message accepted (ok:true)");
+            Ok(())
+        } else {
+            warn!("Telegram rejected the message or returned malformed JSON");
+            Err(TelegramError::Rejected)
+        }
+    })
+    .await;
+
+    match result {
+        Ok(r) => r,
+        Err(_) => Err(TelegramError::Timeout),
+    }
 }
 
-async fn woofduino(control: &mut Control<'_>, stack: &'static Stack<'static>) {
+async fn woofduino(
+    control: &mut Control<'_>,
+    stack: &'static Stack<'static>,
+    telegram: &mut TelegramCtx,
+) {
     let mut error = false;
 
     let delay_long = Duration::from_millis(1000);
@@ -221,68 +329,90 @@ async fn woofduino(control: &mut Control<'_>, stack: &'static Stack<'static>) {
 
     let mut retry_count = 0;
     const MAX_RETRIES: u32 = 5;
+    let mut joined = false;
 
-    loop {
-        match control
-            .join(ssid, cyw43::JoinOptions::new(wifi_password.as_bytes()))
-            .await
+    while retry_count < MAX_RETRIES && !joined {
+        // H2: each join attempt is bounded — the driver can otherwise wait
+        // indefinitely for firmware events.
+        match with_timeout(
+            Duration::from_secs(WIFI_JOIN_TIMEOUT_S),
+            control.join(ssid, cyw43::JoinOptions::new(wifi_password.as_bytes())),
+        )
+        .await
         {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 info!("Joined Wi-Fi!");
-                break;
+                joined = true;
             }
-            Err(e) => {
-                warn!("join failed with status: {}", e.status);
-                retry_count += 1;
-                if retry_count >= MAX_RETRIES {
-                    warn!("Failed to connect after {} attempts", MAX_RETRIES);
-                    error = true;
-                    break;
-                }
+            Ok(Err(e)) => {
+                warn!("join failed: {:?}", e);
+            }
+            Err(_) => {
+                warn!("join timed out after {}s", WIFI_JOIN_TIMEOUT_S);
+            }
+        }
+        if !joined {
+            retry_count += 1;
+            if retry_count < MAX_RETRIES {
                 Timer::after(Duration::from_secs(2)).await;
             }
         }
     }
 
-    if !error {
-        // Stage 3: WiFi connected successfully
-        info!("Stage 3: Wi-Fi connected successfully!");
-        blink_n_times(control, 3, delay_short, delay_long).await;
+    if !joined {
+        warn!("Failed to connect after {} attempts", MAX_RETRIES);
+        error = true;
+    }
 
-        // Wait for DHCP
-        info!("Waiting for DHCP...");
+    if !error {
+        // H2: bounded DHCP wait — with DHCP disabled this loop used to hang
+        // forever.
+        info!("Waiting for DHCP (timeout {}s)...", DHCP_TIMEOUT_S);
+        let dhcp_start = Instant::now();
+        let mut dhcp_ok = false;
         loop {
             if stack.is_config_up() {
                 let cfg = stack.config_v4().unwrap();
                 info!("Got IP: {:?}", cfg.address);
+                dhcp_ok = true;
+                break;
+            }
+            if dhcp_start.elapsed() >= Duration::from_secs(DHCP_TIMEOUT_S) {
+                warn!("DHCP timed out after {}s", DHCP_TIMEOUT_S);
                 break;
             }
             Timer::after(Duration::from_millis(500)).await;
         }
 
-        // Stage 4: Send Telegram message
-        info!("Stage 4: Sending Telegram message...");
-        match send_telegram_message(stack).await {
-            Ok(()) => {
-                info!("Telegram message sent!");
-                blink_n_times(control, 4, delay_short, delay_long).await;
-            }
-            Err(e) => {
-                warn!("Failed to send Telegram message: {:?}", e);
-                error = true;
-            }
-        }
+        if dhcp_ok {
+            // L2: stage 3 means "IP acquired" in BOTH implementations (the
+            // MicroPython version blinks after wlan.isconnected()).
+            info!("Stage 3: Wi-Fi connected, IP acquired");
+            blink_n_times(control, 3, delay_short, delay_long).await;
 
-        if !error {
-            // Final state: Success - LED stays on
-            success_blink(control).await;
+            // Stage 4: Send Telegram message
+            info!("Stage 4: Sending Telegram message...");
+            match send_telegram_message(stack, telegram).await {
+                Ok(()) => {
+                    info!("Telegram message sent!");
+                    blink_n_times(control, 4, delay_short, delay_long).await;
+                }
+                Err(e) => {
+                    warn!("Failed to send Telegram message: {:?}", e);
+                    error = true;
+                }
+            }
         } else {
-            // Error state: Fast blinking indicates failure
-            error_blink(control, delay_long).await;
+            error = true;
         }
+    }
+
+    if !error {
+        // Final state: Success - LED stays on
+        success_blink(control).await;
     } else {
-        // Error state: Fast blinking indicates failure
-        error_blink(control, delay_long).await;
+        // Error state: rapid blinking (L1)
+        error_blink(control).await;
     }
 }
 
@@ -319,12 +449,13 @@ async fn success_blink(control: &mut Control<'_>) -> ! {
     }
 }
 
-async fn error_blink(control: &mut Control<'_>, delay_long: Duration) -> ! {
-    // Rapid blinking to indicate error
+async fn error_blink(control: &mut Control<'_>) -> ! {
+    // L1: rapid error pattern (125ms per transition, ~4Hz) — clearly
+    // distinct from the 1s stage-confirmation blink.
     loop {
         control.gpio_set(0, true).await;
-        Timer::after(delay_long).await;
+        Timer::after(Duration::from_millis(ERROR_BLINK_MS)).await;
         control.gpio_set(0, false).await;
-        Timer::after(delay_long).await;
+        Timer::after(Duration::from_millis(ERROR_BLINK_MS)).await;
     }
 }
