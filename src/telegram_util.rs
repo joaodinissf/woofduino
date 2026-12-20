@@ -370,6 +370,10 @@ pub fn telegram_reply(body: &str) -> TelegramReply {
 /// and trailing garbage all return false. HTTP status must be checked
 /// separately by the caller. Equivalent to
 /// `telegram_reply(body) == TelegramReply::Accepted`.
+///
+/// Not called by the firmware (which uses the tri-state `telegram_reply`);
+/// exercised by the host test suite, hence the allow.
+#[allow(dead_code)]
 pub fn telegram_ok(body: &str) -> bool {
     matches!(telegram_reply(body), TelegramReply::Accepted)
 }
