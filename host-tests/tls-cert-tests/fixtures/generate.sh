@@ -331,6 +331,113 @@ gen_csr leaf_pathlen_violation "unrelated.example"
 sign leaf_pathlen_violation int_pathlen_lower.pem int_pathlen_lower.key leaf_good_ext \
     20260101000000Z 20280101000000Z leaf_pathlen_violation
 
+# ================================================================ RSA-4096 four-entry chain
+# Representative deep chain with RSA-4096 issuers:
+# root4096 -> int4096_a -> int4096_b -> int4096_c -> leaf4096chain
+# (RSA-2048 leaf, SAN service.test). The server presents FOUR entries
+# (leaf + 3 intermediates), exercising multi-entry chain handling well
+# below MAX_CERTIFICATE_ENTRIES (16) with RSA-4096 issuer signatures.
+cat >> "$WORK/extensions.cnf" <<'EOF'
+
+[root4096_ext]
+basicConstraints = critical,CA:TRUE,pathlen:3
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+
+[int4096a_ext]
+basicConstraints = critical,CA:TRUE,pathlen:2
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[int4096b_ext]
+basicConstraints = critical,CA:TRUE,pathlen:1
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[int4096c_ext]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+
+gen_key4096() { # gen_key4096 <name>
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 \
+        -out "$1.key" 2>/dev/null
+}
+
+gen_key4096 root4096
+selfsign root4096 "WoofDuino Host-Test RSA-4096 Root CA (TEST ONLY)" root4096_ext \
+    20240101000000Z 20350101000000Z root4096
+
+gen_key4096 int4096_a
+gen_csr int4096_a "WoofDuino Host-Test RSA-4096 Intermediate A (TEST ONLY)"
+sign int4096_a root4096.pem root4096.key int4096a_ext \
+    20250101000000Z 20300101000000Z int4096_a
+
+gen_key4096 int4096_b
+gen_csr int4096_b "WoofDuino Host-Test RSA-4096 Intermediate B (TEST ONLY)"
+sign int4096_b int4096_a.pem int4096_a.key int4096b_ext \
+    20250101000000Z 20300101000000Z int4096_b
+
+gen_key4096 int4096_c
+gen_csr int4096_c "WoofDuino Host-Test RSA-4096 Intermediate C (TEST ONLY)"
+sign int4096_c int4096_b.pem int4096_b.key int4096c_ext \
+    20250101000000Z 20300101000000Z int4096_c
+
+gen_key leaf4096chain
+gen_csr leaf4096chain "unrelated.example"
+sign leaf4096chain int4096_c.pem int4096_c.key leaf_good_ext \
+    20260101000000Z 20280101000000Z leaf4096chain
+
+# ================================================================ exact-size leaves (CERT_SIZE boundary)
+# leaf_exact2048 / leaf_exact2049: valid leaves (SAN service.test plus a
+# padding SAN entry, signed by the test intermediate) whose DER encoding
+# is EXACTLY 2048 / 2049 bytes — the production CERT_SIZE boundary
+# (src/tls.rs): 2048 must verify, 2049 must fail closed with
+# TlsError::OutOfMemory. The padding SAN entry length is iterated until
+# the exact size is hit (1 byte per character) — fully deterministic.
+gen_key leaf_exact
+for target in 2048 2049; do
+    found=0
+    for padlen in $(seq 0 1600); do
+        pad=$(head -c "$padlen" /dev/zero | tr '\0' 'a')
+        cat > "$WORK/exact_ext.cnf" <<EOF
+[leaf_exact_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:service.test,DNS:${pad}pad.test
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+        sed -e "s|^certificate[ ]*=.*|certificate = intermediate.pem|" \
+            -e "s|^private_key[ ]*=.*|private_key = intermediate.key|" \
+            "$WORK/ca.cnf" > "$WORK/ca_run.cnf"
+        gen_csr leaf_exact "unrelated.example"
+        openssl ca -batch -notext -config "$WORK/ca_run.cnf" \
+            -extensions leaf_exact_ext -extfile "$WORK/exact_ext.cnf" \
+            -startdate 20260101000000Z -enddate 20280101000000Z \
+            -in "$WORK/leaf_exact.csr" -out "$WORK/leaf_exact_tmp.pem" 2>/dev/null
+        openssl x509 -in "$WORK/leaf_exact_tmp.pem" -outform DER -out leaf_exact_tmp.der
+        size=$(stat -c %s leaf_exact_tmp.der)
+        if [ "$size" -eq "$target" ]; then
+            mv leaf_exact_tmp.der "leaf_exact${target}.der"
+            cp "$WORK/leaf_exact_tmp.pem" "leaf_exact${target}.pem"
+            cp leaf_exact.key "leaf_exact${target}.key"
+            found=1
+            break
+        fi
+    done
+    if [ "$found" -ne 1 ]; then
+        echo "ERROR: could not hit exact DER size $target" >&2
+        exit 1
+    fi
+done
+rm -f leaf_exact_tmp.der leaf_exact.key
+
 # ================================================================ cleanup + report
 rm -rf "$WORK"
 echo "Fixtures generated:"

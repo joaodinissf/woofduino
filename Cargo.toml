@@ -88,6 +88,11 @@ embedded-nal-async = "0.9"
 # inside reqwless::Error::Network when classifying body-read failures.
 # Already in the dependency graph via reqwless (0.7.1) — no lock change.
 embedded-io = "0.7"
+# A2/A4: named directly for the BodyRead impl over reqwless's public
+# BodyReader and for TlsConnection's async Write::write_all in src/tls.rs.
+# Already in the dependency graph via reqwless/embassy-net/embedded-tls
+# (0.7.x) — minimal lock update (root dependency list only).
+embedded-io-async = "0.7"
 # The `rsa` crate (pulled in by embedded-tls' signature-rsa feature)
 # requires a global allocator; src/tls.rs initializes a bounded static heap.
 # P-256 key exchange uses the pure-Rust `p256` crate via the ecdh driver —
