@@ -3,9 +3,10 @@
 //! Policy: TLS is refused until an SNTP sync succeeds. After a sync, Unix
 //! time is maintained from the Embassy monotonic clock, so it cannot be
 //! lost in the middle of a handshake. `src/tls.rs` checks
-//! `is_synchronized()` before connecting because the upstream WebPKI
-//! verifier skips certificate date checks when `TlsClock::now()` returns
-//! `None`.
+//! `is_synchronized()` before connecting. When `TlsClock::now()` returns
+//! `None`, the pinned WebPKI verifier uses the latest `notBefore` in
+//! the presented chain as its verification time. That fallback can
+//! accept certificates that are not yet valid at the actual time.
 //!
 //! SNTP is unauthenticated UDP: an on-path attacker can shift time within
 //! certificate validity windows. The plausibility bounds in `ntp.rs` limit
