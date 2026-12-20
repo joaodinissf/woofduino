@@ -185,29 +185,47 @@ at the TLS layer). The no-replay property is preserved structurally
 (single `send()` call, no retry loop) and covered at the HTTP layer by
 existing tests.
 
-## 8. Verification still pending
+## 8. Verification status (updated after the authorized builds, `a8b1ce1`)
 
-1. First authorized `cargo build` (debug + release, thumbv8m.main-none-
-   eabihf): compile errors, `cargo tree -e features` driver/dependency
-   audit, Cargo.lock regeneration, der-workaround removal confirmation.
-2. Linker map inspection: flash growth, heap/stack/static boundaries,
-   unitrait driver symbols resolved (no duplicate HAL versions).
-3. Peak heap and stack measurement during handshakes; heap sizing
-   decision (32 KiB budget validation); repeated-connection leak check.
-4. Hardware: full HTTPS POST to api.telegram.org; negative tests (wrong
+**Done — compile and link (both profiles, `thumbv8m.main-none-eabihf`,
+`--locked --offline`, fresh isolated target dir, Kaspersky enabled,
+no detections):** debug and release build with zero errors on the first
+attempt and zero warnings after `a8b1ce1`. Pre-build graph audit
+confirmed no dalek-family crates in the active graph and zero dalek
+artifacts in the target dir. Release linker map generated and
+inspected; all five embassy-crypto driver symbol families verified
+linked exactly once via nm (16 unique `_embassy_crypto_*` symbols, no
+duplicates, incl. the hardware-TRNG `_embassy_crypto_rng_fill_bytes`).
+Static memory: release ~749 KiB flash of 2 MiB (36.6%), ~103.4 KiB
+static RAM of 512 KiB (20%) incl. the 32 KiB heap; boundaries
+`__ebss=0x200199f0`, `__sheap=__euninit=0x20019df0` (~440 KiB headroom
+below the stack top). cyw43 driver defmt logging confirmed absent from
+the built binary (feature-gated off; remaining strings are
+credential-free panic messages and file paths).
+
+**Still pending:**
+
+1. Peak heap and stack measurement during handshakes on hardware; heap
+   sizing decision (32 KiB budget validation); repeated-connection leak
+   check. (Static reservations are measured; runtime peaks are not.)
+2. Hardware: full HTTPS POST to api.telegram.org; negative tests (wrong
    CA, wrong SAN, expired/not-yet-valid cert, unsynchronized clock) all
    fail closed with zero application bytes sent; two sequential sends;
-   connection after a failed handshake; no automatic POST replay.
-5. Deterministic certificate tests (valid chain, untrusted root, wrong
+   connection after a failed handshake; no automatic POST replay;
+   actual SNTP sync and certificate date accept/reject behavior.
+3. Deterministic certificate tests (valid chain, untrusted root, wrong
    SAN, CN-match/SAN-mismatch, expired, not-yet-valid, invalid
    intermediate, unavailable clock, failed sync, handshake timeout) —
-   require the dependency graph; planned as host tests once builds resume.
+   now unblocked by the successful builds; planned as host tests.
+4. M2: physical cold-boot validation of the cyw43-pio single-DMA-channel
+   caveat (unchanged).
 
 ## 9. Remaining risks and limitations
 
-- **Not compile-verified**: all new code is source-level only until the
-  build hold lifts; API usage was verified by inspection against the
-  pinned revisions, not by the compiler.
+- **Runtime behavior unverified**: the firmware compiles and links in
+  both profiles (section 8), but no code has run on hardware; all
+  runtime properties (handshake success, memory peaks, timing) remain
+  to be demonstrated on device.
 - Git-pinned dependencies track upstream development code; re-pin
   deliberately when embedded-tls/embassy-crypto publish stable releases
   with equivalent guarantees.
