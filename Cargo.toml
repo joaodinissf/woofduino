@@ -38,8 +38,21 @@ critical-section = "1.2"
 static_cell = "2.1"
 
 # HTTPS support
-reqwless = { version = "0.14", default-features = false, features = ["embedded-tls", "defmt"] }
-# Workaround: embedded-tls 0.18.0 (pulled in by reqwless 0.14) uses der's
-# SequenceOf/SetOf without enabling der's "heapless" feature (fixed in 0.19.0).
-# Enabling it here unifies the feature across the graph so 0.18.0 compiles.
-der = { version = "0.8", features = ["heapless"] }
+# R1/C2 remediation (see ADR-TLS-ARCHITECTURE.md): reqwless is used
+# HTTP-only; TLS connection establishment is owned by src/tls.rs using the
+# upstream embedded-tls WebPKI verifier. No stable release provides the
+# WebPKI verifier or the embassy-crypto drivers yet (checked 2026-12-20:
+# crates.io max is embedded-tls 0.19.0 and embassy-crypto is unpublished),
+# so exact reviewed git revisions are pinned — never a floating branch.
+reqwless = { version = "0.14", default-features = false, features = ["defmt"] }
+embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "b976b3cc59d40db5e69205a442ea007335e4f48e", default-features = false, features = ["webpki", "signature-rsa", "key-share-p256", "defmt"] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab" }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab", default-features = false, features = ["embassy-crypto-sha256", "embassy-crypto-hmac-sha256", "embassy-crypto-aes128-gcm", "embassy-crypto-p256-ecdh"] }
+# DNS + TCP connect are driven directly from src/tls.rs and src/clock.rs.
+embedded-nal-async = "0.9"
+# The `rsa` crate (pulled in by embedded-tls' signature-rsa feature)
+# requires a global allocator; src/tls.rs initializes a bounded static heap.
+# P-256 key exchange uses the pure-Rust `p256` crate via the ecdh driver —
+# deliberately NOT x25519-dalek/curve25519-dalek while the Kaspersky
+# investigation (INC000018810208) on that crate family is open.
+embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
