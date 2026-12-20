@@ -40,7 +40,11 @@ try:
     import errno
 except ImportError:
     import uerrno as errno
-from machine import Pin
+try:
+    import urandom
+except ImportError:
+    import random as urandom
+from machine import Pin, RTC
 
 # Import configuration. main.py imports ALL settings from config.py — when
 # copying the template, keep every line (timing constants are evaluated when
@@ -328,6 +332,179 @@ def _wait_connect(sock, deadline):
 
 
 # ---------------------------------------------------------------------------
+# Validated SNTP client (A1).
+# The bundled ntptime.settime() performs NO reply validation: it sends an
+# all-zero query, accepts a datagram from ANY source, and reads only the
+# seconds word. The client below mirrors the Rust implementation
+# (src/ntp.rs, src/clock.rs): a fresh 64-bit random nonce in the transmit
+# field (echoed in the originate field and compared in full), a
+# source-endpoint check, LI/version/mode/stratum validation, a nonzero
+# transmit timestamp, and a 2024..2100 plausibility window with 2036 era
+# rollover resolution. SNTP remains unauthenticated UDP — an on-path
+# attacker can still shift time within certificate validity windows; that
+# documented threat model is unchanged (see CONFIG_SETUP.md).
+# ---------------------------------------------------------------------------
+
+NTP_SERVER = "pool.ntp.org"
+NTP_PORT = 123
+NTP_PACKET_SIZE = 48
+NTP_SYNC_ATTEMPTS = 3
+NTP_ATTEMPT_TIMEOUT_MS = 10000
+NTP_SYNC_TIMEOUT_MS = 30000
+NTP_UNIX_EPOCH_OFFSET = 2208988800  # 1900-01-01 -> 1970-01-01, in seconds
+MIN_PLAUSIBLE_UNIX = 1704067200   # 2024-01-01T00:00:00Z
+MAX_PLAUSIBLE_UNIX = 4102444800   # 2100-01-01T00:00:00Z
+
+
+def _decode_ntp_unix_seconds(seconds_word):
+    """Resolve the 2036 era rollover against the plausibility window
+    (mirrors src/ntp.rs decode_unix_seconds). Returns Unix seconds, or
+    None when no era candidate is plausible (or more than one is — the
+    window is shorter than one era, so that cannot happen)."""
+    result = None
+    for era in range(4):
+        ntp_seconds = era * (1 << 32) + seconds_word
+        if ntp_seconds < NTP_UNIX_EPOCH_OFFSET:
+            continue
+        unix = ntp_seconds - NTP_UNIX_EPOCH_OFFSET
+        if MIN_PLAUSIBLE_UNIX <= unix <= MAX_PLAUSIBLE_UNIX:
+            if result is not None:
+                return None  # ambiguous
+            result = unix
+    return result
+
+
+def _validate_sntp_response(buf, nonce):
+    """Validate one SNTP server reply (mirrors src/ntp.rs parse_response).
+    Returns the Unix transmit time, or None when any check fails."""
+    if len(buf) < NTP_PACKET_SIZE:
+        return None
+    if buf[0] >> 6 == 3:
+        return None  # LI = 3: server alarm condition (unsynchronized)
+    version = (buf[0] >> 3) & 0x07
+    if version != 3 and version != 4:
+        return None
+    if buf[0] & 0x07 != 4:
+        # Mode 4 (server) only. Mode 5 (broadcast) is never solicited by
+        # a client query and must not be able to set the clock.
+        return None
+    stratum = buf[1]
+    if stratum == 0 or stratum > 15:
+        return None  # 0 = kiss-o'-death / unsynchronized
+    if buf[24:32] != nonce:
+        return None  # originate field must echo our full 64-bit nonce
+    seconds = int.from_bytes(buf[40:44], "big")
+    fraction = int.from_bytes(buf[44:48], "big")
+    if seconds == 0 and fraction == 0:
+        return None  # unset transmit-timestamp sentinel
+    return _decode_ntp_unix_seconds(seconds)
+
+
+def _civil_from_unix(unix):
+    """Convert Unix seconds to (year, month, day, hour, minute, second,
+    weekday) with weekday 0 = Monday, without time.gmtime(): on 32-bit
+    MicroPython ports gmtime's argument is limited to the mp_int_t range
+    and post-2038 timestamps would overflow. Civil-from-days algorithm
+    (proleptic Gregorian calendar)."""
+    days = unix // 86400
+    secs = unix % 86400
+    weekday = (days + 3) % 7  # 1970-01-01 was a Thursday (= 3)
+    z = days + 719468
+    era = z // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + (3 if mp < 10 else -9)
+    if m <= 2:
+        y += 1
+    return (y, m, d, secs // 3600, (secs % 3600) // 60, secs % 60, weekday)
+
+
+def _sntp_attempt(addr, deadline):
+    """One bounded SNTP exchange. Returns True only when a fully
+    validated reply from the exact queried endpoint sets the RTC."""
+    nonce = bytes([urandom.getrandbits(8) for _ in range(8)])
+    query = bytearray(NTP_PACKET_SIZE)
+    query[0] = 0x23  # LI = 0, VN = 4, mode = 3 (client)
+    query[40:48] = nonce  # transmit field carries the nonce (no own time)
+
+    sock = usocket.socket(usocket.AF_INET, usocket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)
+        # Bounded send (lwIP buffers can briefly report EAGAIN).
+        while True:
+            remaining = time.ticks_diff(deadline, time.ticks_ms())
+            if remaining <= 0:
+                return False
+            try:
+                sock.sendto(query, addr)
+                break
+            except OSError as e:
+                if _errno_of(e) != errno.EAGAIN:
+                    raise
+                time.sleep_ms(remaining if remaining < IO_QUANTUM_MS else IO_QUANTUM_MS)
+        # Bounded receive: same EAGAIN + quantum pattern as _tls_read.
+        while True:
+            remaining = time.ticks_diff(deadline, time.ticks_ms())
+            if remaining <= 0:
+                return False
+            try:
+                buf, source = sock.recvfrom(64)
+            except OSError as e:
+                if _errno_of(e) != errno.EAGAIN:
+                    raise
+                time.sleep_ms(remaining if remaining < IO_QUANTUM_MS else IO_QUANTUM_MS)
+                continue
+            if source != addr:
+                # Not the endpoint we queried: ignore the datagram and
+                # keep waiting within the attempt budget. An off-path
+                # attacker can neither supply nor veto the time sample.
+                continue
+            unix = _validate_sntp_response(buf, nonce)
+            if unix is None:
+                return False  # malformed or forged reply: fail the attempt
+            t = _civil_from_unix(unix)
+            # rp2 RTC datetime: (year, month, day, weekday, hour, min,
+            # sec, subseconds); weekday 0 = Monday, matching t[6].
+            RTC().datetime((t[0], t[1], t[2], t[6], t[3], t[4], t[5], 0))
+            return True
+    finally:
+        sock.close()
+
+
+def sync_clock_via_sntp():
+    """Synchronize the RTC via validated SNTP (A1). Bounded: at most
+    NTP_SYNC_ATTEMPTS attempts inside one NTP_SYNC_TIMEOUT_MS budget. The
+    DNS lookup is a separate, lwIP-bounded phase (same documented
+    limitation as the HTTPS DNS phase); the budget is checked when it
+    returns. Returns True only when a validated reply set the RTC — the
+    caller refuses to send otherwise."""
+    try:
+        addr = usocket.getaddrinfo(NTP_SERVER, NTP_PORT)[0][-1]
+    except Exception as e:
+        print(f"NTP DNS lookup failed ({type(e).__name__})")
+        return False
+    deadline = time.ticks_add(time.ticks_ms(), NTP_SYNC_TIMEOUT_MS)
+    for attempt in range(1, NTP_SYNC_ATTEMPTS + 1):
+        remaining = time.ticks_diff(deadline, time.ticks_ms())
+        if remaining <= 0:
+            break
+        budget = remaining if remaining < NTP_ATTEMPT_TIMEOUT_MS else NTP_ATTEMPT_TIMEOUT_MS
+        try:
+            if _sntp_attempt(addr, time.ticks_add(time.ticks_ms(), budget)):
+                print("RTC synchronized via SNTP")
+                return True
+        except Exception as e:
+            # Log only the exception type (H3: messages can echo data).
+            print(f"NTP attempt {attempt} failed ({type(e).__name__})")
+    print("NTP sync failed - no validated server reply")
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Bounded HTTP/1.1 response reader (R5) on top of the nonblocking I/O above.
 # ---------------------------------------------------------------------------
 
@@ -612,16 +789,14 @@ def main():
         print("Stage 3: Wi-Fi connected, IP acquired")
         blink_n_times(3, DELAY_SHORT, DELAY_LONG)
 
-        # C2 round 3: certificate date validation needs a clock that was
-        # actually SYNCHRONIZED — an RTC year alone cannot establish that
-        # (a wrong-but-plausible year would pass a heuristic check). Require
-        # a successful NTP sync and fail safely — refuse to send — otherwise.
+        # C2 round 3 + A1: certificate date validation needs a clock that
+        # was actually SYNCHRONIZED — an RTC year alone cannot establish
+        # that. The bundled ntptime.settime() validates nothing, so a
+        # validated SNTP client (above) is used; without a successful
+        # sync we fail safely and refuse to send.
         clock_ok = False
         try:
-            import ntptime
-            ntptime.settime()
-            clock_ok = True
-            print("RTC synchronized via NTP")
+            clock_ok = sync_clock_via_sntp()
         except Exception as e:
             print(f"NTP sync failed ({type(e).__name__})")
         if not clock_ok:

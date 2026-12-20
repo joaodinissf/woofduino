@@ -103,9 +103,15 @@ class FakePin:
 
 class FakeRTC:
     year = 2021
+    datetime_calls = []
 
-    def datetime(self):
-        return (FakeRTC.year, 1, 1, 0, 0, 0, 0, 0)
+    def datetime(self, value=None):
+        # Models machine.RTC().datetime([datetime]): no argument gets,
+        # a tuple sets.
+        if value is None:
+            return (FakeRTC.year, 1, 1, 0, 0, 0, 0, 0)
+        FakeRTC.datetime_calls.append(tuple(value))
+        FakeRTC.year = value[0]
 
 
 _module("machine", Pin=FakePin, RTC=FakeRTC)
@@ -142,18 +148,6 @@ class FakeWLAN:
 
 _module("network", WLAN=FakeWLAN, STA_IF=0)
 
-ntptime = _module("ntptime")
-ntptime.script = {}
-
-
-def _settime():
-    if ntptime.script.get("error"):
-        raise ntptime.script["error"]
-    FakeRTC.year = 2026
-
-
-ntptime.settime = _settime
-
 
 def _is_numeric_ipv4(host):
     parts = host.split(".")
@@ -168,15 +162,20 @@ def _is_numeric_ipv4(host):
 class FakeSocket:
     """Raw socket. Nonblocking mode raises OSError(EAGAIN) when no data is
     available; script items: bytes=data, None=EOF, EAGAIN_SENTINEL=raise,
-    callable=called with the socket (may advance the clock)."""
+    callable=called with the socket (may advance the clock).
+
+    UDP datagrams use the separate "udp_reads" script: items are
+    (bytes, source_addr) tuples, EAGAIN_SENTINEL, or callables returning
+    such a tuple. sendto() records into sent_datagrams."""
 
     script = {}
     instances = []
 
-    def __init__(self):
+    def __init__(self, *a, **k):
         self.reads = list(FakeSocket.script.get("reads", []))
         self.pending = b""
         self.written = bytearray()
+        self.sent_datagrams = []
         self.connected_to = None
         self.nonblocking = False
         self.closed = False
@@ -232,6 +231,28 @@ class FakeSocket:
     def close(self):
         self.closed = True
 
+    def sendto(self, data, addr):
+        if FakeSocket.script.get("udp_send_error"):
+            raise FakeSocket.script["udp_send_error"]
+        self.sent_datagrams.append((bytes(data), addr))
+        return len(data)
+
+    def recvfrom(self, n):
+        # Datagrams are consumed from the SHARED script queue: several
+        # SNTP attempts (each with its own socket) draw from one network.
+        reads = FakeSocket.script.get("udp_reads")
+        if not reads:
+            if self.nonblocking:
+                raise OSError(EAGAIN, "EAGAIN")  # no datagram yet
+            return b"", None
+        item = reads.pop(0)
+        if callable(item):
+            item = item(self)
+        if item is EAGAIN_SENTINEL:
+            raise OSError(EAGAIN, "EAGAIN")
+        data, source = item
+        return data[:n], source  # real recvfrom truncates oversized datagrams
+
 
 getaddrinfo_calls = []
 
@@ -273,9 +294,29 @@ select_stub = _module("select", POLLIN=1, POLLOUT=4, POLLERR=8, POLLHUP=16, poll
 _module("uselect", POLLIN=1, POLLOUT=4, POLLERR=8, POLLHUP=16, poll=FakePoll)
 
 socket_stub = _module("socket", socket=FakeSocket, getaddrinfo=fake_getaddrinfo,
-                      AF_INET=2, SOCK_STREAM=1)
+                      AF_INET=2, SOCK_STREAM=1, SOCK_DGRAM=2)
 _module("usocket", socket=FakeSocket, getaddrinfo=fake_getaddrinfo,
-        AF_INET=2, SOCK_STREAM=1)
+        AF_INET=2, SOCK_STREAM=1, SOCK_DGRAM=2)
+
+
+class FakeUrandom(types.ModuleType):
+    """Deterministic urandom stub: getrandbits(8) returns scripted bytes
+    in order, then 0xAB forever, so the SNTP nonce is known to tests."""
+
+    def __init__(self):
+        super().__init__("urandom")
+        self.script = []
+
+    def getrandbits(self, n):
+        assert n == 8, n
+        if self.script:
+            return self.script.pop(0)
+        return 0xAB
+
+
+urandom_stub = FakeUrandom()
+sys.modules["urandom"] = urandom_stub
+DEFAULT_NONCE = bytes([0xAB] * 8)
 
 
 tls_wrap_calls = []
@@ -381,8 +422,9 @@ def reset(reads=None, **script):
     FakeSocket.instances.clear()
     FakeWLAN.script = {}
     FakeWLAN.instances.clear()
-    ntptime.script = {}
+    urandom_stub.script.clear()
     FakeRTC.year = 2021
+    FakeRTC.datetime_calls.clear()
     fake_time.now = 0
     fake_time.advance_per_read = 0
     FakePoll.poll_timeouts.clear()
@@ -726,8 +768,161 @@ def test_m5_activation_error():
 
 
 # ---------------------------------------------------------------------------
-# C2 round 3: NTP sync required before sending
+# A1: validated SNTP client (MicroPython) + C2 sync requirement
 # ---------------------------------------------------------------------------
+
+NTP_ADDR = ("93.184.216.34", 123)  # matches fake_getaddrinfo
+NTP_EPOCH_OFFSET = 2208988800
+UNIX_2026 = 1767225600  # 2026-01-01T00:00:00Z
+
+
+def sntp_reply(unix_seconds, first=0x24, stratum=2, source=NTP_ADDR,
+               fraction=0, originate=DEFAULT_NONCE):
+    """Wire-correct SNTP server reply (mirrors the Rust test fixtures):
+    LI/VN/mode byte, stratum, originate echo, transmit timestamp as two
+    big-endian u32 words (seconds, fraction)."""
+    pkt = bytearray(48)
+    pkt[0] = first
+    pkt[1] = stratum
+    pkt[24:32] = originate
+    ntp_seconds = unix_seconds + NTP_EPOCH_OFFSET
+    pkt[40:44] = (ntp_seconds & 0xFFFFFFFF).to_bytes(4, "big")
+    pkt[44:48] = fraction.to_bytes(4, "big")
+    return (bytes(pkt), source)
+
+
+def test_a1_civil_from_unix_known_answers():
+    check("A1 civil 1970-01-01 (Thursday)",
+          main._civil_from_unix(0) == (1970, 1, 1, 0, 0, 0, 3))
+    check("A1 civil 2024-01-01 (Monday)",
+          main._civil_from_unix(1704067200) == (2024, 1, 1, 0, 0, 0, 0))
+    check("A1 civil 2026-01-01 (Thursday)",
+          main._civil_from_unix(1767225600) == (2026, 1, 1, 0, 0, 0, 3))
+    check("A1 civil 2036-02-07 06:28:16 (rollover instant)",
+          main._civil_from_unix(2085978496) == (2036, 2, 7, 6, 28, 16, 3))
+    check("A1 civil 2040-01-01 (Sunday, era 1)",
+          main._civil_from_unix(2208988800) == (2040, 1, 1, 0, 0, 0, 6))
+    check("A1 civil 2100-01-01 (Friday, window edge)",
+          main._civil_from_unix(4102444800) == (2100, 1, 1, 0, 0, 0, 4))
+
+
+def test_a1_valid_reply_sets_rtc():
+    reset(udp_reads=[sntp_reply(UNIX_2026)])
+    check("A1 valid SNTP reply synchronizes", main.sync_clock_via_sntp() is True)
+    check("A1 RTC set from validated sample", FakeRTC.year == 2026)
+    sock = FakeSocket.instances[-1]
+    check("A1 exactly one query sent", len(sock.sent_datagrams) == 1)
+    query, qaddr = sock.sent_datagrams[0]
+    check("A1 query addressed to the server", qaddr == NTP_ADDR, str(qaddr))
+    check("A1 query is 48 bytes, VN4/mode3",
+          len(query) == 48 and query[0] == 0x23)
+    check("A1 query carries the random nonce", query[40:48] == DEFAULT_NONCE)
+    check("A1 query rest is zero", all(b == 0 for b in query[1:40]))
+
+
+def test_a1_wrong_source_ignored_then_valid():
+    reset(udp_reads=[
+        sntp_reply(UNIX_2026, source=("203.0.113.9", 123)),  # off-path attacker
+        sntp_reply(UNIX_2026),
+    ])
+    check("A1 off-path datagram ignored, real reply accepted",
+          main.sync_clock_via_sntp() is True)
+    check("A1 RTC set by the real server only", FakeRTC.year == 2026)
+
+
+def test_a1_only_wrong_source_fails():
+    reset(udp_reads=[sntp_reply(UNIX_2026, source=("203.0.113.9", 123))])
+    check("A1 wrong-source-only sync fails", main.sync_clock_via_sntp() is False)
+    check("A1 wrong-source-only leaves RTC unset", FakeRTC.datetime_calls == [])
+
+
+def test_a1_originate_mismatch_rejected():
+    reset(udp_reads=[sntp_reply(UNIX_2026,
+                                originate=b"\xde\xad\xbe\xef\x00\x11\x22\x33")])
+    check("A1 originate mismatch fails sync", main.sync_clock_via_sntp() is False)
+    check("A1 originate mismatch leaves RTC unset", FakeRTC.datetime_calls == [])
+
+
+def test_a1_broadcast_mode_rejected():
+    reset(udp_reads=[sntp_reply(UNIX_2026, first=0x25)])  # mode 5 (broadcast)
+    check("A1 broadcast mode 5 rejected", main.sync_clock_via_sntp() is False)
+    check("A1 broadcast reply leaves RTC unset", FakeRTC.datetime_calls == [])
+
+
+def test_a1_leap_alarm_rejected():
+    reset(udp_reads=[sntp_reply(UNIX_2026, first=0xE4)])  # LI = 3
+    check("A1 LI=3 alarm rejected", main.sync_clock_via_sntp() is False)
+
+
+def test_a1_bad_version_rejected():
+    reset(udp_reads=[sntp_reply(UNIX_2026, first=0x2C)])  # VN = 5
+    check("A1 version 5 rejected", main.sync_clock_via_sntp() is False)
+    reset(udp_reads=[sntp_reply(UNIX_2026, first=0x1C)])  # VN = 3, mode 4
+    check("A1 version 3 accepted", main.sync_clock_via_sntp() is True)
+
+
+def test_a1_bad_stratum_rejected():
+    reset(udp_reads=[sntp_reply(UNIX_2026, stratum=0)])  # kiss-o'-death
+    check("A1 stratum 0 rejected", main.sync_clock_via_sntp() is False)
+    reset(udp_reads=[sntp_reply(UNIX_2026, stratum=16)])
+    check("A1 stratum 16 rejected", main.sync_clock_via_sntp() is False)
+
+
+def test_a1_zero_transmit_rejected():
+    pkt = bytearray(48)
+    pkt[0] = 0x24
+    pkt[1] = 2
+    pkt[24:32] = DEFAULT_NONCE
+    # bytes 40..48 stay zero: the unset transmit-timestamp sentinel
+    reset(udp_reads=[(bytes(pkt), NTP_ADDR)])
+    check("A1 zero transmit timestamp rejected", main.sync_clock_via_sntp() is False)
+
+
+def test_a1_short_packet_rejected():
+    reset(udp_reads=[(b"\x24" * 47, NTP_ADDR)])
+    check("A1 short packet rejected", main.sync_clock_via_sntp() is False)
+
+
+def test_a1_implausible_time_rejected():
+    # 1995-01-01: outside the 2024..2100 window in every era.
+    reset(udp_reads=[sntp_reply(788918400)])
+    check("A1 implausible (1995) timestamp rejected",
+          main.sync_clock_via_sntp() is False)
+
+
+def test_a1_era_rollover_2040():
+    # 2040-01-01T00:00:00Z = Unix 2208988800; NTP seconds 4417977600 wrap
+    # past 2^32 into era 1 (seconds field 123010304).
+    reset(udp_reads=[sntp_reply(2208988800)])
+    check("A1 post-2036 era rollover resolved", main.sync_clock_via_sntp() is True)
+    check("A1 RTC year 2040 after rollover", FakeRTC.year == 2040)
+
+
+def test_a1_nonzero_fraction_accepted():
+    reset(udp_reads=[sntp_reply(UNIX_2026, fraction=0x80000000)])
+    check("A1 nonzero fraction truncates to whole seconds",
+          main.sync_clock_via_sntp() is True and FakeRTC.year == 2026)
+
+
+def test_a1_bounded_when_server_silent():
+    reset()  # no datagrams ever arrive
+    start = fake_time.now
+    check("A1 silent server fails", main.sync_clock_via_sntp() is False)
+    elapsed = fake_time.now - start
+    check("A1 silent server bounded by overall budget",
+          0 < elapsed <= 30000, str(elapsed))
+
+
+def test_a1_retry_recovers():
+    # First attempt gets a forged reply (bad originate), second a valid one.
+    reset(udp_reads=[
+        sntp_reply(UNIX_2026, originate=b"\x00" * 8),
+        sntp_reply(UNIX_2026),
+    ])
+    check("A1 sync recovers on a later attempt", main.sync_clock_via_sntp() is True)
+    check("A1 two queries sent across attempts",
+          sum(len(s.sent_datagrams) for s in FakeSocket.instances) == 2)
+
 
 class _StopMain(Exception):
     pass
@@ -758,30 +953,35 @@ def run_main():
 
 
 def test_c2_ntp_fail_cold_boot():
-    reset()
+    reset()  # silent "server": no validated reply ever arrives
     FakeWLAN.script = {"isconnected": True}
-    ntptime.script = {"error": OSError("ntp failed")}
     FakeRTC.year = 2021
     sent = run_main()
     check("C2-r3 cold boot without NTP refuses to send", sent == [])
 
 
 def test_c2_ntp_fail_plausible_rtc_year():
-    # Round-3 review point: a plausible RTC year alone must NOT be enough.
+    # A plausible RTC year alone must NOT be enough.
     reset()
     FakeWLAN.script = {"isconnected": True}
-    ntptime.script = {"error": OSError("ntp failed")}
     FakeRTC.year = 2026  # plausible-looking but never synchronized this boot
     sent = run_main()
     check("C2-r3 plausible RTC year without NTP still refuses", sent == [])
 
 
-def test_c2_ntp_success():
-    reset()
+def test_c2_forged_ntp_reply_refuses_send():
+    reset(udp_reads=[sntp_reply(UNIX_2026, originate=b"\x01" * 8)])
     FakeWLAN.script = {"isconnected": True}
-    ntptime.script = {}
     sent = run_main()
-    check("C2-r3 NTP success sends", len(sent) == 1)
+    check("C2 forged SNTP reply never enables sending", sent == [])
+    check("C2 forged SNTP reply leaves RTC unset", FakeRTC.datetime_calls == [])
+
+
+def test_c2_ntp_success():
+    reset(udp_reads=[sntp_reply(UNIX_2026)])
+    FakeWLAN.script = {"isconnected": True}
+    sent = run_main()
+    check("C2-r3 validated NTP success sends", len(sent) == 1)
     check("C2-r3 NTP synchronized the clock", FakeRTC.year == 2026)
 
 
@@ -825,8 +1025,25 @@ if __name__ == "__main__":
     test_m5_immediate_success()
     test_m5_construction_error()
     test_m5_activation_error()
+    test_a1_civil_from_unix_known_answers()
+    test_a1_valid_reply_sets_rtc()
+    test_a1_wrong_source_ignored_then_valid()
+    test_a1_only_wrong_source_fails()
+    test_a1_originate_mismatch_rejected()
+    test_a1_broadcast_mode_rejected()
+    test_a1_leap_alarm_rejected()
+    test_a1_bad_version_rejected()
+    test_a1_bad_stratum_rejected()
+    test_a1_zero_transmit_rejected()
+    test_a1_short_packet_rejected()
+    test_a1_implausible_time_rejected()
+    test_a1_era_rollover_2040()
+    test_a1_nonzero_fraction_accepted()
+    test_a1_bounded_when_server_silent()
+    test_a1_retry_recovers()
     test_c2_ntp_fail_cold_boot()
     test_c2_ntp_fail_plausible_rtc_year()
+    test_c2_forged_ntp_reply_refuses_send()
     test_c2_ntp_success()
     test_c2_wifi_failure_skips_send()
 

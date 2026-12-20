@@ -143,7 +143,10 @@ leaving renewal headroom):
   time would be required for a stronger guarantee; for this device's threat
   model (credential theft / impersonation of Telegram) the residual risk is
   accepted and documented. This matches the MicroPython implementation,
-  which also uses unauthenticated SNTP (`ntptime`) and refuses to send
+  which also uses unauthenticated SNTP (a validated client in `main.py`,
+  mirroring `src/ntp.rs`/`src/clock.rs`: full 64-bit originate nonce echo,
+  source-endpoint check, mode/stratum/LI/version validation, 2024..2100
+  plausibility window with 2036 era rollover) and refuses to send
   without a sync.
 
 ## 6. Heap, stack and flash implications
