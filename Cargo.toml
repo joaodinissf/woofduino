@@ -3,25 +3,52 @@ name = "woofduino"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+## Opt-in diagnostic logging (defmt over RTT). DISABLED by default:
+## plain `cargo build` / `cargo build --release` produce firmware with no
+## defmt code, no defmt/thiserror dependencies in the active graph and no
+## logging overhead (log arguments are not even evaluated). Enable with
+## `cargo build --features defmt` — see CONFIG_SETUP.md.
+##
+## H3: this feature deliberately does NOT enable the `defmt` feature of
+## cyw43 or cyw43-pio — cyw43's debug logging can expose the WiFi
+## passphrase and cyw43-pio traces SPI traffic. Driver logging stays
+## compiled out in BOTH configurations.
+defmt = [
+    "dep:defmt",
+    "dep:defmt-rtt",
+    "panic-probe/print-defmt",
+    "embassy-executor/defmt",
+    "embassy-time/defmt",
+    "embassy-time/defmt-timestamp-uptime",
+    "embassy-rp/defmt",
+    "embassy-net/defmt",
+    "reqwless/defmt",
+    "embedded-tls/defmt",
+]
+
 [build-dependencies]
 toml = "1.2"
 
 [dependencies]
-# Core Embassy dependencies
-embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
-embassy-time = { version = "0.5.2", features = ["defmt", "defmt-timestamp-uptime"] }
-embassy-rp = { version = "0.10.0", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp235xa", "binary-info"] }
+# Core Embassy dependencies. Logging-related features are NOT enabled
+# here; they are propagated exclusively through the top-level `defmt`
+# feature above, so the default build carries no logging infrastructure.
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
+embassy-time = "0.5.2"
+embassy-rp = { version = "0.10.0", features = ["unstable-pac", "time-driver", "critical-section-impl", "rp235xa", "binary-info"] }
 # R9: "udp" is required for the UdpSocket used by the SNTP client in
 # src/clock.rs; embassy-net 0.9.1 gates it behind the "udp" feature
 # (udp = ["smoltcp/socket-udp"]).
-embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "dhcpv4", "dns", "udp"] }
+embassy-net = { version = "0.9.1", features = ["tcp", "dhcpv4", "dns", "udp"] }
 
 # WiFi support
-# H3 round 3: the "defmt" feature is removed from both driver crates — with
+# H3 round 3: the "defmt" feature is removed from both driver crates and
+# is never re-enabled (not even by the top-level `defmt` feature) — with
 # debug logging enabled, cyw43 0.7 logs buffers containing the WiFi
 # passphrase to the device log, and cyw43-pio traces SPI traffic. JoinError
-# still implements core::fmt::Debug unconditionally, so main.rs logs join
-# failures via defmt::Debug2Format.
+# still implements core::fmt::Debug unconditionally, so join failures are
+# logged via defmt::Debug2Format when the `defmt` feature is enabled.
 cyw43 = { version = "0.7.0" }
 # M2: cyw43-pio 0.10.0 serializes TX/RX on ONE DMA channel; embassy#6948
 # tracks a single-bit corruption risk on RP2350 (fixed upstream with two
@@ -29,10 +56,14 @@ cyw43 = { version = "0.7.0" }
 # repeated cold boots on hardware and evaluate the upstream fix when released.
 cyw43-pio = { version = "0.10.0" }
 
-# Debugging
-defmt = "1.2.0"
-defmt-rtt = "1.3.1"
-panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+# Diagnostic logging — optional, activated only by the `defmt` feature.
+# panic-probe is NOT optional: it provides the single panic handler in BOTH
+# configurations. Without `print-defmt` it ignores the panic message and
+# triggers a HardFault (safe production behavior, no defmt symbols); with
+# it (via the `defmt` feature) the panic message is printed over defmt/RTT.
+defmt = { version = "1.2.0", optional = true }
+defmt-rtt = { version = "1.3.1", optional = true }
+panic-probe = { version = "1.0.0" }
 
 # Core embedded dependencies
 cortex-m = { version = "0.7.10", features = ["inline-asm"] }
@@ -47,8 +78,8 @@ static_cell = "2.1"
 # WebPKI verifier or the embassy-crypto drivers yet (checked 2026-12-20:
 # crates.io max is embedded-tls 0.19.0 and embassy-crypto is unpublished),
 # so exact reviewed git revisions are pinned — never a floating branch.
-reqwless = { version = "0.14", default-features = false, features = ["defmt"] }
-embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "b976b3cc59d40db5e69205a442ea007335e4f48e", default-features = false, features = ["webpki", "signature-rsa", "key-share-p256", "defmt"] }
+reqwless = { version = "0.14", default-features = false }
+embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "b976b3cc59d40db5e69205a442ea007335e4f48e", default-features = false, features = ["webpki", "signature-rsa", "key-share-p256"] }
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab" }
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab", default-features = false, features = ["embassy-crypto-sha256", "embassy-crypto-hmac-sha256", "embassy-crypto-aes128-gcm", "embassy-crypto-p256-ecdh"] }
 # DNS + TCP connect are driven directly from src/tls.rs and src/clock.rs.

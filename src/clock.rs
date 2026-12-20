@@ -51,7 +51,9 @@ struct ClockAnchor {
 /// `None` = not synchronized (explicit unsynchronized state).
 static ANCHOR: Mutex<RefCell<Option<ClockAnchor>>> = Mutex::new(RefCell::new(None));
 
-#[derive(defmt::Format)]
+// `Format` is derived only when diagnostic logging is compiled in (see
+// src/logging.rs); log arguments are discarded unevaluated otherwise.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ClockError {
     Dns,
     NoAddress,
