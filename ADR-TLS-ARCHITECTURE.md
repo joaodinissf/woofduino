@@ -481,3 +481,36 @@ framing outcomes, real-verifier handshakes, RSA-4096 four-entry chain,
 CERT_SIZE 2048/2049 boundary fixtures). First authorized compilation may
 surface errors to fix; R1/C2/M2 runtime and hardware validation remain
 open.
+
+## 13. Round-6 review fixes (B1/A2/A4/A5) — status
+
+- **B1 (critical, missing TLS flush)**: verified against all three pinned
+  layers — embedded-tls `write()` buffers application bytes in the record
+  write buffer and only `flush()` sends the record (default
+  `FlushPolicy::Strict` also flushes the transport); embedded-io-async
+  0.7 `write_all` never flushes; reqwless 0.14 `send()` explicitly
+  flushed before `Response::read`. The round-5 flow omitted the flush.
+  `SendIo` now has `flush()`, called by `run_send_flow` after the single
+  POST write and before the first response read, inside the existing
+  absolute deadline. Flush failure propagates as `FlowError::Transport`
+  (uncertain delivery, no read, no replay). The host mock is now a
+  buffered transport whose pending bytes become visible only on
+  successful flush, so an omitted flush fails every flow test.
+- **A2 (repeated Transfer-Encoding)**: any second TE field is rejected in
+  `inspect_headers` (Rust) and `_read_headers` (MicroPython) — repeated
+  lines combine as a list (RFC 9110 §5.2) and chunked may not apply twice
+  (RFC 9112 §6.1). Identical duplicate Content-Length remains
+  consolidated (RFC 9112 §6.3).
+- **A4 (integration coverage)**: the mock drives the full
+  CertificateVerify step with the synthetic signing fixtures (corrupted
+  signature → zero HTTP bytes, no response read; valid-signature positive
+  control) and verification uses the hostname forwarded through the flow
+  (forwarding positive/negative tests).
+- **A5 (MicroPython)**: status-line validation (HTTP/1.0|1.1 + three-digit
+  code 100..599) and whole-body UTF-8 validation (RFC 8259 §8.1) added;
+  negative cases with multibyte positive controls.
+
+Commits: `90d7494` (B1+A4), `d710538` (A2), `6297032` (A5), this doc.
+All tests WRITTEN BUT NOT EXECUTED — build hold in effect; compilation
+and automated testing are planned to migrate to GitHub Actions on Linux
+(reviewer-owned). R1/C2/M2 remain open pending hardware validation.
