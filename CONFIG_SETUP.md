@@ -77,6 +77,25 @@ Alternatives that need no local file:
   picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/woofduino
   ```
 
+### Linux CI
+
+The [Linux workflow](.github/workflows/linux-ci.yml) covers pull requests to
+`main`, pushes to `main` and manual runs. Leave the Actions variable
+`WOOFDUINO_LINUX_CI` unset while builds and tests are on hold. Both jobs
+require the value `true`. A skipped job provides no validation evidence.
+
+- **Host tests** run the MicroPython logic suites under CPython, six standalone
+  Rust suites and the certificate and send-flow integration tests. The explicit
+  Linux target overrides the test crate's Windows default and the parent ARM target.
+- **Firmware** checks the default dependency graph for defmt, thiserror and
+  Dalek packages before building debug and release for the Pico 2 W. It uses
+  disposable credentials and leaves diagnostic logging disabled. The workflow
+  neither publishes firmware nor flashes a board.
+
+Each job fetches dependencies with its committed lockfile using `--locked`.
+Subsequent Cargo commands use `--frozen` to prevent network access by Cargo
+and lockfile changes. Hardware checks still require a physical board.
+
 ### Diagnostic Logging (optional, disabled by default)
 
 Production firmware builds **without** diagnostic logging. Plain `cargo build` / `cargo build --release` produce firmware with no defmt code and no logging dependencies in the active dependency graph; log calls compile to nothing and their arguments are not even evaluated.
