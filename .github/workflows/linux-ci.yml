@@ -1,0 +1,116 @@
+name: WoofDuino Linux CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: woofduino-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  ARM_TARGET: thumbv8m.main-none-eabihf
+  HOST_TARGET: x86_64-unknown-linux-gnu
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    name: Linux host tests
+    # Leave this variable unset until Linux builds and tests are authorized.
+    if: vars.WOOFDUINO_LINUX_CI == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run MicroPython logic tests with CPython
+        run: |
+          python3 micropython/tests/test_main_logic.py
+          python3 micropython/tests/test_microphone_logic.py
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version --verbose
+          cargo --version
+
+      - name: Run standalone Rust tests
+        run: |
+          for source in config_validate.rs src/{ntp,rng_state,telegram_util,tls_gate,logging}.rs; do
+            echo "Testing $source"
+            binary="$RUNNER_TEMP/$(basename "$source" .rs)-tests"
+            rustc --edition 2024 --test "$source" -o "$binary"
+            "$binary"
+          done
+
+      - name: Run certificate verification and send-flow tests
+        working-directory: host-tests/tls-cert-tests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/tls-tests
+        # Override the nested Windows host default and the parent ARM target.
+        run: |
+          cargo fetch --locked --target "$HOST_TARGET"
+          cargo test --frozen --target "$HOST_TARGET" \
+            --test cert_verification --test send_flow_integration
+
+  firmware:
+    name: Pico 2 W firmware
+    if: vars.WOOFDUINO_LINUX_CI == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and ARM target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$ARM_TARGET"
+          rustc --version --verbose
+          cargo --version
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/firmware" >> "$GITHUB_ENV"
+
+      - name: Check the default firmware dependency graph
+        run: |
+          cargo fetch --locked --target "$ARM_TARGET"
+          cargo tree --frozen --target "$ARM_TARGET" --edges normal,build \
+            --prefix none --format '{p}' > "$RUNNER_TEMP/firmware-tree.txt"
+          awk '
+            $1 ~ /^(defmt|thiserror)(-|$)/ || $1 ~ /(^|-)dalek(-|$)/ {
+              print "Unexpected default firmware dependency", $1
+              bad = 1
+            }
+            END { exit (bad || NR == 0) }
+          ' "$RUNNER_TEMP/firmware-tree.txt"
+
+      - name: Prepare disposable firmware configuration
+        run: |
+          test ! -e config.toml
+          test ! -L config.toml
+          cat >config.toml <<'TOML'
+          [wifi]
+          ssid = "woofduino-ci"
+          password = "dummy-password-ci"
+          [telegram]
+          bot_token = "123456789:dummy_token_for_ci_only"
+          chat_id = "123456789"
+          message = "CI build only"
+          TOML
+
+      - name: Compile and link default debug firmware
+        run: cargo build --frozen --target "$ARM_TARGET"
+
+      - name: Compile and link default release firmware
+        run: cargo build --frozen --release --target "$ARM_TARGET"
