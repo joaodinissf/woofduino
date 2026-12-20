@@ -50,6 +50,8 @@ Committed fixtures are the canonical set the tests run against.
 | `int_ca_false.der` + `leaf_via_int_ca_false.der` | CA:FALSE certificate in the INTERMEDIATE position under the test root (keyUsage includes keyCertSign so refusal can only come from basicConstraints) + its leaf — the invalid-CA-basic-constraints negative test |
 | `root_pathlen0.der`, `intermediate_pathlen0.der`, `leaf_pathlen0.der` | pathlen:0 root + pathlen:0 intermediate + leaf — documentation test: anchor pathlen is never validated, and pathlen:0 with only a non-CA leaf below is legitimately satisfied |
 | `int_pathlen_lower.der` + `leaf_pathlen_violation.der` | A second CA issued beneath the pathlen:0 intermediate, with a leaf under it — the actual pathLenConstraintViolated negative test |
+| `root4096.der`, `int4096_a.der`, `int4096_b.der`, `int4096_c.der`, `leaf4096chain.der` | RSA-4096 four-entry chain: root4096 → intA → intB → intC → leaf (RSA-2048, SAN `service.test`, 2026–2028); the server presents four entries (leaf + 3 intermediates) with RSA-4096 issuer signatures |
+| `leaf_exact2048.der`, `leaf_exact2049.der` | Valid leaves (SAN `service.test` + padding SAN entry, signed by the test intermediate, 2026–2028) whose DER encoding is EXACTLY 2048 / 2049 bytes — the production CERT_SIZE boundary: 2048 verifies, 2049 fails closed with `TlsError::OutOfMemory`. Padding SAN length is iterated to hit the exact size deterministically |
 
 Only `.der` and `.key` files are committed; the `.pem` copies are
 regenerable generation intermediates (gitignored).

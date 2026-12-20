@@ -553,6 +553,83 @@ pub fn classify_body_read_failure(framing: Framing, kind: BodyReadErrorKind) -> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// A2: raw response-header inspection before the body is consumed.
+//
+// reqwless 0.14 keeps only the LAST Content-Length header and its body()
+// hint prefers FixedLength ahead of Chunked, so ambiguous framing must be
+// rejected from the RAW headers (via Response::headers()) before reading:
+// conflicting Content-Length values, Transfer-Encoding together with
+// Content-Length, and any Transfer-Encoding other than a sole "chunked"
+// token. Identical duplicate Content-Length values are consolidated per
+// RFC 9112 §6.3.
+// ---------------------------------------------------------------------------
+
+/// Framing decision from raw header inspection (A2).
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum HeaderInspection {
+    /// Content-Length framing with this body length.
+    FixedLength(usize),
+    /// Chunked transfer coding (sole token).
+    Chunked,
+    /// No framing headers: read until close.
+    CloseDelimited,
+}
+
+/// Header inspection failures (A2). All fail closed.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum HeaderError {
+    ConflictingContentLength,
+    TransferEncodingWithContentLength,
+    UnsupportedTransferEncoding,
+    MalformedContentLength,
+}
+
+/// Inspect raw response headers (A2). `headers` yields (name, value) pairs
+/// exactly like reqwless's public `Response::headers()` iterator.
+pub fn inspect_headers<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<HeaderInspection, HeaderError> {
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut te_present = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            let v = core::str::from_utf8(value).map_err(|_| HeaderError::MalformedContentLength)?;
+            // Strict unsigned decimal: 1+ DIGIT (no signs, no spaces).
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HeaderError::MalformedContentLength);
+            }
+            let n: usize = v.parse().map_err(|_| HeaderError::MalformedContentLength)?;
+            match content_length {
+                Some(prev) if prev != n => return Err(HeaderError::ConflictingContentLength),
+                _ => content_length = Some(n),
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            te_present = true;
+            let v = core::str::from_utf8(value)
+                .map_err(|_| HeaderError::UnsupportedTransferEncoding)?;
+            // Exact token match: a sole "chunked" coding (case-insensitive,
+            // optional whitespace). Lists and other codings are rejected.
+            let mut tokens = v.split(',');
+            match (tokens.next(), tokens.next()) {
+                (Some(t), None) if t.trim().eq_ignore_ascii_case("chunked") => chunked = true,
+                _ => return Err(HeaderError::UnsupportedTransferEncoding),
+            }
+        }
+    }
+    if te_present && content_length.is_some() {
+        return Err(HeaderError::TransferEncodingWithContentLength);
+    }
+    if chunked {
+        Ok(HeaderInspection::Chunked)
+    } else if let Some(n) = content_length {
+        Ok(HeaderInspection::FixedLength(n))
+    } else {
+        Ok(HeaderInspection::CloseDelimited)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +803,103 @@ mod tests {
         // telegram_ok agrees.
         assert!(!telegram_ok("{\"ok\":true,\"o\\u006b\":false}"));
         assert!(telegram_ok("{\"o\\u006b\":true}"));
+    }
+
+    #[test]
+    fn a2_header_inspection() {
+        fn inspect(hdrs: &[(&str, &str)]) -> Result<HeaderInspection, HeaderError> {
+            inspect_headers(hdrs.iter().map(|(n, v)| (*n, v.as_bytes())))
+        }
+        // No framing headers -> close-delimited.
+        assert_eq!(inspect(&[]), Ok(HeaderInspection::CloseDelimited));
+        assert_eq!(
+            inspect(&[("Content-Type", "application/json")]),
+            Ok(HeaderInspection::CloseDelimited)
+        );
+        // Content-Length framing, case-insensitive name.
+        assert_eq!(
+            inspect(&[("content-length", "11")]),
+            Ok(HeaderInspection::FixedLength(11))
+        );
+        assert_eq!(
+            inspect(&[("Content-Length", "0")]),
+            Ok(HeaderInspection::FixedLength(0))
+        );
+        // Identical duplicates are consolidated (RFC 9112 §6.3).
+        assert_eq!(
+            inspect(&[("Content-Length", "11"), ("Content-Length", "11")]),
+            Ok(HeaderInspection::FixedLength(11))
+        );
+        // Conflicting duplicates are rejected (reqwless would keep the
+        // last one silently).
+        assert_eq!(
+            inspect(&[("Content-Length", "120"), ("Content-Length", "11")]),
+            Err(HeaderError::ConflictingContentLength)
+        );
+        // Strict decimal: signs, spaces, hex, empty are rejected.
+        assert_eq!(
+            inspect(&[("Content-Length", "+11")]),
+            Err(HeaderError::MalformedContentLength)
+        );
+        assert_eq!(
+            inspect(&[("Content-Length", " 11")]),
+            Err(HeaderError::MalformedContentLength)
+        );
+        assert_eq!(
+            inspect(&[("Content-Length", "")]),
+            Err(HeaderError::MalformedContentLength)
+        );
+        assert_eq!(
+            inspect(&[("Content-Length", "0x11")]),
+            Err(HeaderError::MalformedContentLength)
+        );
+        // Chunked as the sole TE token (case-insensitive, whitespace ok).
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "chunked")]),
+            Ok(HeaderInspection::Chunked)
+        );
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "Chunked")]),
+            Ok(HeaderInspection::Chunked)
+        );
+        // TE + CL together is rejected even when both are individually
+        // valid (reqwless would prefer FixedLength silently).
+        assert_eq!(
+            inspect(&[
+                ("Transfer-Encoding", "chunked"),
+                ("Content-Length", "11")
+            ]),
+            Err(HeaderError::TransferEncodingWithContentLength)
+        );
+        // Substring matches, lists and other codings are rejected.
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "xchunked")]),
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "chunked, gzip")]),
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "gzip")]),
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
+        // Identical duplicate TE headers are consolidated.
+        assert_eq!(
+            inspect(&[
+                ("Transfer-Encoding", "chunked"),
+                ("Transfer-Encoding", "chunked")
+            ]),
+            Ok(HeaderInspection::Chunked)
+        );
+        // Conflicting duplicate TE headers are rejected.
+        assert_eq!(
+            inspect(&[
+                ("Transfer-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked")
+            ]),
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
     }
 
     #[test]
