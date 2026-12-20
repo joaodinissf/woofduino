@@ -14,14 +14,17 @@ embassy-rp = { version = "0.10.0", features = ["defmt", "unstable-pac", "time-dr
 embassy-net = { version = "0.9.1", features = ["defmt", "tcp", "dhcpv4", "dns"] }
 
 # WiFi support
-# H3: "firmware-logs" removed — with debug logging enabled, cyw43 0.7 logs
-# buffers containing the WiFi passphrase to the device log.
-cyw43 = { version = "0.7.0", features = ["defmt"] }
+# H3 round 3: the "defmt" feature is removed from both driver crates — with
+# debug logging enabled, cyw43 0.7 logs buffers containing the WiFi
+# passphrase to the device log, and cyw43-pio traces SPI traffic. JoinError
+# still implements core::fmt::Debug unconditionally, so main.rs logs join
+# failures via defmt::Debug2Format.
+cyw43 = { version = "0.7.0" }
 # M2: cyw43-pio 0.10.0 serializes TX/RX on ONE DMA channel; embassy#6948
 # tracks a single-bit corruption risk on RP2350 (fixed upstream with two
 # channels, not yet released). We use the slower RM2_CLOCK_DIVIDER — verify
 # repeated cold boots on hardware and evaluate the upstream fix when released.
-cyw43-pio = { version = "0.10.0", features = ["defmt"] }
+cyw43-pio = { version = "0.10.0" }
 
 # Debugging
 defmt = "1.2.0"
