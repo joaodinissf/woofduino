@@ -534,9 +534,11 @@ def _read_more(s, deadline, buf, limit):
 def _read_headers(s, deadline):
     """Read response headers. Returns (status, headers_dict, rest_bytes).
 
-    R5 round 3: conflicting Content-Length fields are rejected before
-    storing (RFC 9112 §6.3 — ambiguous framing must never be accepted), as
-    is a message carrying both Transfer-Encoding and Content-Length.
+    R5 round 3 + A5: conflicting Content-Length/Transfer-Encoding fields
+    are rejected before storing (RFC 9112 §6.3 — ambiguous framing must
+    never be accepted), as is a message carrying both Transfer-Encoding
+    and Content-Length, a header line without a colon, or an empty
+    field name.
     """
     buf = bytearray()
     while True:
@@ -558,12 +560,21 @@ def _read_headers(s, deadline):
         raise HttpError("malformed status code")
     headers = {}
     for line in lines[1:]:
+        # A5: every header line must contain a colon and a non-empty
+        # field name; partition() silently accepts lines without one.
+        if ":" not in line:
+            raise HttpError("malformed header line")
         k, _, v = line.partition(":")
         key = k.strip().lower()
         val = v.strip()
-        if key == "content-length":
+        if not key:
+            raise HttpError("malformed header line")
+        if key == "content-length" or key == "transfer-encoding":
+            # A5: conflicting duplicates of the framing headers are
+            # rejected (identical duplicates are consolidated, RFC 9112
+            # §6.3) — ambiguous framing must never be accepted.
             if key in headers and headers[key] != val:
-                raise HttpError("conflicting content-length headers")
+                raise HttpError("conflicting " + key + " headers")
             if key not in headers:
                 headers[key] = val
         else:
@@ -604,7 +615,13 @@ def _read_chunked(s, deadline, initial):
                 break
             if not _read_more(s, deadline, buf, MAX_HEADER_BYTES):
                 raise HttpError("premature EOF in chunk header")
-        size = int(line.split(";")[0].strip(), 16)
+        # A5: strict unsigned hex chunk size (RFC 9112): 1+ HEXDIG
+        # only, optional extensions after ';'. int(x, 16) would accept
+        # signs and 0x prefixes — reject those explicitly.
+        size_text = line.split(";")[0].strip()
+        if not size_text or any(c not in "0123456789abcdefABCDEF" for c in size_text):
+            raise HttpError("malformed chunk size")
+        size = int(size_text, 16)
         if size == 0:
             # Consume optional trailers up to the terminating blank line.
             while True:
@@ -634,23 +651,32 @@ def _read_chunked(s, deadline, initial):
 
 
 def _read_response(s, deadline):
-    """Bounded HTTP/1.1 response reader (R5). Returns (status, body_bytes).
+    """Bounded HTTP/1.1 response reader (R5, A5). Returns (status, body_bytes).
     Handles Content-Length, chunked and close-delimited framing; rejects
-    premature EOF and conflicting lengths; enforces the byte cap with an
-    EOF probe at the limit. Raises HttpError on any framing error, cap
-    overflow or deadline expiry.
+    premature EOF, conflicting lengths, header lines without a colon,
+    non-strict chunk sizes / Content-Length values and any
+    Transfer-Encoding other than a sole "chunked" token; enforces the byte
+    cap with an EOF probe at the limit. Raises HttpError on any framing
+    error, cap overflow or deadline expiry.
     """
     status, headers, rest = _read_headers(s, deadline)
-    te = headers.get("transfer-encoding", "").lower()
+    # A5: exact token matching — only a sole "chunked" coding is
+    # supported. Substring matches ("xchunked"), lists ("chunked, gzip")
+    # and other codings are rejected instead of misparsed.
+    te = headers.get("transfer-encoding")
     cl = headers.get("content-length")
-    if "chunked" in te:
+    if te is not None:
+        tokens = [t.strip().lower() for t in te.split(",")]
+        if tokens != ["chunked"]:
+            raise HttpError("unsupported transfer-encoding")
         body = _read_chunked(s, deadline, rest)
     elif cl is not None:
-        try:
-            n = int(cl)
-        except ValueError:
+        # A5: strict unsigned decimal Content-Length (1+ DIGIT); int()
+        # would accept signs.
+        if not cl or any(c not in "0123456789" for c in cl):
             raise HttpError("malformed content-length")
-        if n < 0 or n > MAX_RESPONSE_BYTES:
+        n = int(cl)
+        if n > MAX_RESPONSE_BYTES:
             raise HttpError("response body exceeds byte cap")
         body = _read_exact(s, deadline, n, rest)
     else:
@@ -663,13 +689,295 @@ def _read_response(s, deadline):
     return status, body
 
 
+# ---------------------------------------------------------------------------
+# Strict JSON response validation (A5).
+# MicroPython's ujson is a SUPERSET parser (modjson.c treats commas and
+# colons as whitespace and does not verify bracket pairing) and ujson.loads
+# keeps the LAST duplicate key, so {"ok":true,"o\u006b":false} would be
+# accepted as ok:true. The validator below mirrors src/telegram_util.rs:
+# the ENTIRE input must be valid JSON, the root must be an object, and
+# EXACTLY ONE top-level key decoding to "ok" (escape sequences decoded)
+# must hold a boolean. Returns True (accepted), False (explicit Telegram
+# rejection) or None (malformed/ambiguous — untrustworthy).
+# ---------------------------------------------------------------------------
+
+_JSON_MAX_DEPTH = 32
+
+
+def _json_key_is_ok(raw):
+    """True when the JSON string token raw (including quotes) decodes to
+    exactly "ok"; mirrors src/telegram_util.rs json_string_decodes_to_ok."""
+    inner = raw[1:-1]
+    target = b"ok"
+    t = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        c = inner[i]
+        if c == 0x5C:  # backslash
+            i += 1
+            if i >= n:
+                return False
+            e = inner[i]
+            if e == 0x22:
+                dec = 0x22
+            elif e == 0x5C:
+                dec = 0x5C
+            elif e == 0x2F:
+                dec = 0x2F
+            elif e == 0x62:
+                dec = 0x08
+            elif e == 0x66:
+                dec = 0x0C
+            elif e == 0x6E:
+                dec = 0x0A
+            elif e == 0x72:
+                dec = 0x0D
+            elif e == 0x74:
+                dec = 0x09
+            elif e == 0x75:  # u
+                if i + 4 >= n:
+                    return False
+                v = 0
+                for k in range(1, 5):
+                    h = inner[i + k]
+                    if 48 <= h <= 57:
+                        d = h - 48
+                    elif 65 <= h <= 70:
+                        d = h - 65 + 10
+                    elif 97 <= h <= 102:
+                        d = h - 97 + 10
+                    else:
+                        return False
+                    v = v * 16 + d
+                i += 4
+                if v > 0x7F:
+                    # Non-ASCII scalar (incl. surrogates) cannot be in "ok".
+                    return False
+                dec = v
+            else:
+                return False
+        elif c >= 0x80:
+            return False  # UTF-8 lead/continuation byte
+        else:
+            dec = c
+        if t >= len(target) or dec != target[t]:
+            return False
+        t += 1
+        i += 1
+    return t == len(target)
+
+
+class _StrictJson:
+    """Strict JSON parser mirroring src/telegram_util.rs (A5). Tracks
+    top-level keys decoding to "ok" while parsing the root object."""
+
+    def __init__(self, data):
+        self.b = data
+        self.i = 0
+        self.depth = 0
+        self.ok_count = 0
+        self.ok_value = None
+
+    def peek(self):
+        return self.b[self.i] if self.i < len(self.b) else -1
+
+    def ws(self):
+        while self.i < len(self.b) and self.b[self.i] in (32, 9, 13, 10):
+            self.i += 1
+
+    def expect(self, c):
+        if self.peek() == c:
+            self.i += 1
+            return True
+        return False
+
+    def literal(self, s):
+        if self.b[self.i:self.i + len(s)] == s:
+            self.i += len(s)
+            return True
+        return False
+
+    def parse_string(self):
+        """Validate one string token; return (start, end) including the
+        quotes, or None."""
+        if not self.expect(0x22):  # "
+            return None
+        start = self.i - 1
+        while self.i < len(self.b):
+            c = self.b[self.i]
+            if c == 0x22:  # "
+                self.i += 1
+                return (start, self.i)
+            if c == 0x5C:  # backslash
+                self.i += 1
+                if self.i >= len(self.b):
+                    return None
+                e = self.b[self.i]
+                self.i += 1
+                if e in (0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74):
+                    pass
+                elif e == 0x75:  # u
+                    for _ in range(4):
+                        if self.i >= len(self.b):
+                            return None
+                        h = self.b[self.i]
+                        if not (48 <= h <= 57 or 65 <= h <= 70 or 97 <= h <= 102):
+                            return None
+                        self.i += 1
+                else:
+                    return None
+            elif c < 0x20:
+                return None  # raw control character
+            else:
+                self.i += 1
+        return None  # unterminated
+
+    def parse_number(self):
+        # -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        if self.peek() == 0x2D:  # -
+            self.i += 1
+        c = self.peek()
+        if c == 48:  # 0
+            self.i += 1
+        elif 49 <= c <= 57:
+            self.i += 1
+            while 48 <= self.peek() <= 57:
+                self.i += 1
+        else:
+            return False
+        if self.peek() == 0x2E:  # .
+            self.i += 1
+            if not 48 <= self.peek() <= 57:
+                return False
+            while 48 <= self.peek() <= 57:
+                self.i += 1
+        if self.peek() in (0x65, 0x45):  # e E
+            self.i += 1
+            if self.peek() in (0x2B, 0x2D):  # + -
+                self.i += 1
+            if not 48 <= self.peek() <= 57:
+                return False
+            while 48 <= self.peek() <= 57:
+                self.i += 1
+        return True
+
+    def parse_value(self):
+        """Return (kind, bool_value) or None on error. kind is one of
+        "null", "bool", "num", "str", "arr", "obj"."""
+        self.ws()
+        c = self.peek()
+        if c == 0x7B:  # {
+            self.depth += 1
+            if self.depth > _JSON_MAX_DEPTH:
+                return None
+            r = self.parse_object(False)
+            self.depth -= 1
+            return ("obj", None) if r else None
+        if c == 0x5B:  # [
+            self.depth += 1
+            if self.depth > _JSON_MAX_DEPTH:
+                return None
+            r = self.parse_array()
+            self.depth -= 1
+            return ("arr", None) if r else None
+        if c == 0x22:  # "
+            return ("str", None) if self.parse_string() else None
+        if c == 0x74:  # t
+            return ("bool", True) if self.literal(b"true") else None
+        if c == 0x66:  # f
+            return ("bool", False) if self.literal(b"false") else None
+        if c == 0x6E:  # n
+            return ("null", None) if self.literal(b"null") else None
+        if c == 0x2D or 48 <= c <= 57:
+            return ("num", None) if self.parse_number() else None
+        return None
+
+    def parse_object(self, is_root):
+        if not self.expect(0x7B):  # {
+            return False
+        self.ws()
+        if self.peek() == 0x7D:  # }
+            self.i += 1
+            return True
+        while True:
+            self.ws()
+            tok = self.parse_string()
+            if tok is None:
+                return False
+            key = self.b[tok[0]:tok[1]]
+            self.ws()
+            if not self.expect(0x3A):  # :
+                return False
+            value = self.parse_value()
+            if value is None:
+                return False
+            if is_root and _json_key_is_ok(key):
+                self.ok_count += 1
+                self.ok_value = value
+            self.ws()
+            c = self.peek()
+            if c == 0x2C:  # ,
+                self.i += 1
+            elif c == 0x7D:  # }
+                self.i += 1
+                return True
+            else:
+                return False
+
+    def parse_array(self):
+        if not self.expect(0x5B):  # [
+            return False
+        self.ws()
+        if self.peek() == 0x5D:  # ]
+            self.i += 1
+            return True
+        while True:
+            if self.parse_value() is None:
+                return False
+            self.ws()
+            c = self.peek()
+            if c == 0x2C:  # ,
+                self.i += 1
+            elif c == 0x5D:  # ]
+                self.i += 1
+                return True
+            else:
+                return False
+
+
+def _strict_ok(body):
+    """Strict Telegram reply classification (A5). Returns True (ok:true),
+    False (ok:false) or None (malformed/ambiguous)."""
+    p = _StrictJson(body)
+    p.ws()
+    if p.peek() != 0x7B:  # root must be an object
+        return None
+    p.depth = 1
+    if not p.parse_object(True):
+        return None
+    p.ws()
+    if p.i != len(p.b):
+        return None  # trailing garbage
+    if p.ok_count != 1:
+        # Missing, or duplicated (incl. escaped equivalents) ok key.
+        return None
+    kind, value = p.ok_value
+    if kind != "bool":
+        return None
+    return value
+
+
 def https_post_json(host, path, payload):
     """
     Minimal HTTPS POST with full certificate verification (C2), nonblocking
     bounded stream I/O (R6), UTF-8 byte-accurate request framing (R4) and a
-    bounded HTTP/1.1 response reader (R5). Returns (status_code,
-    parsed_json_or_None). Raises HttpError/OSError on transport, TLS,
-    framing or timeout errors. Never retries the POST.
+    bounded HTTP/1.1 response reader (R5). Returns (status_code, ok_value)
+    where ok_value is True (ok:true), False (ok:false) or None
+    (malformed/ambiguous) from the strict validator (A5) — NOT ujson.loads,
+    which is a superset parser with last-duplicate-wins keys. Raises
+    HttpError/OSError on transport, TLS, framing or timeout errors. Never
+    retries the POST.
 
     Deadline scoping (H2 round 3): the HTTPS_TIMEOUT_S budget starts when
     this function is entered. DNS is a SEPARATE phase: lwIP getaddrinfo()
@@ -719,12 +1027,9 @@ def https_post_json(host, path, payload):
             status, resp_body = _read_response(s, deadline)
             # H2 round 3: never accept a response that arrived late.
             _check_deadline(deadline)
-            parsed = None
-            try:
-                parsed = ujson.loads(resp_body)
-            except Exception:
-                parsed = None
-            return status, parsed
+            # A5: strict validation (superset-parser and duplicate-key
+            # safe) instead of ujson.loads.
+            return status, _strict_ok(resp_body)
         finally:
             s.close()
     finally:
@@ -747,11 +1052,12 @@ def send_telegram_message(bot_token, chat_id, message):
         # H3: log the status only — never dump response bodies to the log.
         print(f"Telegram HTTP status: {status}")
 
-        # M4: require a successful HTTP status AND a top-level ok:true.
+        # M4 + A5: require a successful HTTP status AND exactly one
+        # top-level ok:true from the strict validator.
         if status < 200 or status >= 300:
             print(f"Telegram HTTP error: {status}")
             return False
-        if data is not None and data.get("ok") is True:
+        if data is True:
             print("Telegram message accepted (ok:true)")
             return True
         print("Telegram rejected the message or returned malformed JSON")

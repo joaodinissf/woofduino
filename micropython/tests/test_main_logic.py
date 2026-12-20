@@ -593,6 +593,136 @@ def test_r5_non_2xx_and_ok_false():
 
 
 # ---------------------------------------------------------------------------
+# A5: strict JSON ok validation + HTTP framing strictness (MicroPython)
+# ---------------------------------------------------------------------------
+
+def _resp_with_body(body, status=b"200 OK", extra_headers=b""):
+    return (b"HTTP/1.1 " + status + b"\r\n" + extra_headers +
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
+def test_a5_json_duplicate_and_escaped_ok():
+    # The reviewer's reproduced case: ujson.loads keeps the LAST
+    # duplicate key, so this was accepted as ok:true.
+    reset(reads=[_resp_with_body(b'{"ok":true,"o\\u006b":false}')])
+    check("A5 escaped-duplicate ok rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"o\\u006b":false,"ok":true}')])
+    check("A5 escaped-duplicate ok rejected (reverse order)",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok":true,"ok":false}')])
+    check("A5 plain duplicate ok rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok":true,"ok":true}')])
+    check("A5 identical duplicate ok still rejected (ambiguous)",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_a5_json_escaped_single_ok_accepted():
+    reset(reads=[_resp_with_body(b'{"o\\u006b":true}')])
+    check("A5 single escaped ok key accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+    reset(reads=[_resp_with_body(b'{"\\u006f\\u006b":true}')])
+    check("A5 fully escaped ok key accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+    reset(reads=[_resp_with_body(b'{"result":{"o\\u006b":false},"ok":true}')])
+    check("A5 nested escaped ok ignored",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_a5_json_superset_parser_rejected():
+    # Inputs MicroPython's ujson (modjson) accepts but strict JSON
+    # forbids: trailing comma, mismatched delimiter, missing colon
+    # (modjson treats colons as whitespace).
+    reset(reads=[_resp_with_body(b'{"ok":true,}')])
+    check("A5 trailing comma rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok":true]')])
+    check("A5 mismatched delimiter rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok" true}')])
+    check("A5 missing colon rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok":true} garbage')])
+    check("A5 trailing garbage rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'[{"ok":true}]')])
+    check("A5 non-object root rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"ok":1}')])
+    check("A5 non-boolean ok rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[_resp_with_body(b'{"result":{}}')])
+    check("A5 missing ok rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_a5_chunk_size_strictness():
+    def chunked(size_line):
+        return (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                size_line + b"\r\n" + OK_BODY + b"\r\n0\r\n\r\n")
+    # int(x, 16) accepts these; strict HEXDIG-only must reject them.
+    reset(reads=[chunked(b"+b")])
+    check("A5 signed chunk size rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[chunked(b"-b")])
+    check("A5 negative chunk size rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[chunked(b"0xb")])
+    check("A5 0x-prefixed chunk size rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[chunked(b"b b")])
+    check("A5 chunk size with inner space rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Extensions after ';' remain valid.
+    reset(reads=[chunked(b"b;foo=bar")])
+    check("A5 chunk extension accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_a5_transfer_encoding_token_matching():
+    def with_te(te):
+        return (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: " + te + b"\r\n\r\n" +
+                b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n")
+    reset(reads=[with_te(b"xchunked")])
+    check("A5 TE substring match rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_te(b"chunked, gzip")])
+    check("A5 TE coding list rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_te(b"gzip")])
+    check("A5 unsupported TE coding rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_te(b"Chunked")])
+    check("A5 TE case-insensitive chunked accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+    # Conflicting duplicate TE headers.
+    reset(reads=[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"
+                 b"Transfer-Encoding: chunked\r\n\r\n"
+                 b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n"])
+    check("A5 conflicting duplicate TE rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_a5_header_line_and_content_length_strictness():
+    # Header line without a colon (partition() used to accept it).
+    reset(reads=[b"HTTP/1.1 200 OK\r\nBadLine\r\nContent-Length: 11\r\n\r\n" + OK_BODY])
+    check("A5 header line without colon rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Empty field name.
+    reset(reads=[b"HTTP/1.1 200 OK\r\n: value\r\nContent-Length: 11\r\n\r\n" + OK_BODY])
+    check("A5 empty header name rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Signed Content-Length (int() used to accept it).
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: +11\r\n\r\n" + OK_BODY])
+    check("A5 signed Content-Length rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 1.1\r\n\r\n" + OK_BODY])
+    check("A5 non-integer Content-Length rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+# ---------------------------------------------------------------------------
 # H2 round 3: enforceable deadline with elapsed-time assertions
 # ---------------------------------------------------------------------------
 
@@ -1010,6 +1140,12 @@ if __name__ == "__main__":
     test_r5_over_cap_close_delimited()
     test_r5_cap_content_length_and_chunked()
     test_r5_non_2xx_and_ok_false()
+    test_a5_json_duplicate_and_escaped_ok()
+    test_a5_json_escaped_single_ok_accepted()
+    test_a5_json_superset_parser_rejected()
+    test_a5_chunk_size_strictness()
+    test_a5_transfer_encoding_token_matching()
+    test_a5_header_line_and_content_length_strictness()
     test_h2_late_final_read_rejected()
     test_h2_slow_dns_documented_phase()
     test_h2_stalled_peer()
