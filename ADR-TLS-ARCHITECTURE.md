@@ -345,3 +345,53 @@ compilation of the whole graph, linker/map and memory measurement, and
 all hardware tests (section 8) — the build hold (Kaspersky
 INC000018810208) remains in effect. M2 (cyw43-pio cold-boot
 validation) remains pending physical hardware.
+
+## 11. Optional diagnostic logging (defmt cargo feature, disabled by default)
+
+Added after the TLS work: diagnostic logging is now an explicit opt-in.
+Plain `cargo build` / `cargo build --release` produce firmware with **no
+defmt code and no defmt/thiserror dependencies in the active dependency
+graph** (verified with `cargo tree --locked --offline --target
+thumbv8m.main-none-eabihf -e normal,build`: no defmt, defmt-macros,
+defmt-parser, defmt-rtt, thiserror, thiserror-impl or dalek-family
+crates). `cargo build --features defmt` compiles logging in.
+
+- A single top-level `defmt` cargo feature consolidates all logging
+  feature propagation (`dep:defmt`, `dep:defmt-rtt`,
+  `panic-probe/print-defmt`, and the `defmt` features of embassy-executor,
+  embassy-time (+`defmt-timestamp-uptime`), embassy-rp, embassy-net,
+  reqwless and the pinned embedded-tls). The feature lists in section 3
+  describe the TLS-decision-time configuration; logging features now live
+  under this opt-in feature instead of being always-on.
+- **H3 preserved:** the `defmt` features of cyw43 and cyw43-pio are never
+  enabled — not even by `--features defmt` (verified with
+  `cargo tree -e features -i cyw43` / `-i cyw43-pio` in both
+  configurations: only the `default` feature is active). Driver logging
+  stays compiled out; application diagnostics remain available.
+- **Panic handling:** `panic-probe` is unconditional and provides the
+  single panic handler in both configurations. Default build: message
+  ignored, HardFault. `--features defmt`: message printed over defmt/RTT
+  (`print-defmt`). `build.rs` emits `-Tdefmt.x` only when the feature is
+  enabled (`CARGO_FEATURE_DEFMT`); all other linker arguments, memory.x,
+  boot metadata and heap/stack boundaries are unchanged.
+- **Source mechanism:** `src/logging.rs`. Disabled builds get no-op macros
+  via `#[macro_use] mod logging;` textual scope (arguments are discarded
+  as raw tokens — never evaluated, formatted or resolved); enabled builds
+  use `#[cfg(feature = "defmt")] use defmt::*;` at the logging modules.
+  Call sites are identical in both configurations; `Format` derives use
+  `#[cfg_attr(feature = "defmt", derive(defmt::Format))]`; variables used
+  only inside log arguments are underscore-prefixed. See the module
+  documentation and CONFIG_SETUP.md ("Diagnostic Logging").
+- Verification at implementation time (build hold in effect, nothing
+  compiled): both dependency configurations verified with locked offline
+  `cargo tree` (default: no defmt/thiserror/dalek, all essential deps
+  present; `--features defmt`: defmt+defmt-rtt present, thiserror present
+  only via defmt-parser, no dalek, cyw43/cyw43-pio defmt off, all
+  TLS/network/crypto features intact in both); `src/logging.rs` standalone
+  `rustc --test -D warnings` (3/3, proving arguments are neither evaluated
+  nor resolved in disabled builds); a mock crate mirroring every real
+  call-site shape compiled clean under `-D warnings` in disabled mode;
+  existing standalone suites (ntp 22/22, telegram_util 12/12, tls_gate
+  2/2, config_validate 18/18) and MicroPython suites re-run clean.
+  **Actual ARM compilation of both configurations remains pending**
+  (build hold); see the PR description for the exact commands.
