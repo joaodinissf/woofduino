@@ -13,9 +13,20 @@
 //! would be needed for a stronger guarantee. This matches the MicroPython
 //! implementation, which also uses unauthenticated SNTP and refuses to send
 //! without a sync. See ADR-TLS-ARCHITECTURE.md section 5.
+//!
+//! Storage (R8): the sync anchor lives in a
+//! `critical_section::Mutex<RefCell<Option<ClockAnchor>>>` instead of
+//! atomics — `thumbv8m.main-none-eabihf` has no native 64-bit atomics
+//! (`rustc --print cfg` lists target_has_atomic = 8/16/32/ptr only). The
+//! anchor is `Copy`, so readers copy it out inside one short critical
+//! section and do the monotonic arithmetic outside it; both fields are
+//! published in a single critical section, so no reader can observe a torn
+//! anchor. `None` is the explicit unsynchronized state. No critical section
+//! is ever held across an await.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::cell::RefCell;
 
+use critical_section::Mutex;
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, Stack};
@@ -30,9 +41,15 @@ const NTP_PORT: u16 = 123;
 const SYNC_ATTEMPTS: usize = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
-static SYNCHRONIZED: AtomicBool = AtomicBool::new(false);
-static SYNC_UNIX_SECONDS: AtomicU64 = AtomicU64::new(0);
-static SYNC_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Coherent clock snapshot: Unix time at the monotonic tick it was sampled.
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    unix_seconds: u64,
+    ticks: u64,
+}
+
+/// `None` = not synchronized (explicit unsynchronized state).
+static ANCHOR: Mutex<RefCell<Option<ClockAnchor>>> = Mutex::new(RefCell::new(None));
 
 #[derive(defmt::Format)]
 pub enum ClockError {
@@ -45,19 +62,19 @@ pub enum ClockError {
 
 /// True once an SNTP sync has succeeded this boot.
 pub fn is_synchronized() -> bool {
-    SYNCHRONIZED.load(Ordering::Relaxed)
+    critical_section::with(|cs| ANCHOR.borrow_ref(cs).is_some())
 }
 
 /// Current Unix time, or `None` until synchronized. After a sync the time
 /// is derived from the monotonic clock, so it remains available throughout
-/// certificate verification.
+/// certificate verification. The anchor is copied out under a short
+/// critical section; the elapsed-time arithmetic runs outside it.
 pub fn now_unix() -> Option<u64> {
-    if !is_synchronized() {
-        return None;
-    }
-    let sync_ticks = SYNC_TICKS.load(Ordering::Relaxed);
-    let elapsed = Instant::now().duration_since(Instant::from_ticks(sync_ticks));
-    Some(SYNC_UNIX_SECONDS.load(Ordering::Relaxed) + elapsed.as_secs())
+    let anchor = critical_section::with(|cs| *ANCHOR.borrow_ref(cs));
+    anchor.map(|a| {
+        let elapsed = Instant::now().duration_since(Instant::from_ticks(a.ticks));
+        a.unix_seconds + elapsed.as_secs()
+    })
 }
 
 /// `TlsClock` implementation for the WebPKI verifier. Returns `None` until
@@ -99,9 +116,10 @@ pub async fn synchronize(stack: &Stack<'static>) -> Result<(), ClockError> {
     Err(last_err)
 }
 
-/// One bounded SNTP attempt. The transmit timestamp is a random nonce: the
-/// server echoes it in the originate field, which lets us reject responses
-/// that do not answer this exact query.
+/// One bounded SNTP attempt. The transmit timestamp field carries a fresh
+/// random 64-bit nonce: the server echoes it in the originate field, which
+/// lets us reject responses that do not answer this exact query (full
+/// 64-bit comparison, R7).
 async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), ClockError> {
     let mut nonce = [0u8; 8];
     embassy_crypto::rng_fill_bytes(&mut nonce);
@@ -118,9 +136,12 @@ async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), Clo
             .map_err(|_| ClockError::Socket)?;
         let sample =
             ntp::parse_response(&buf[..n], &nonce).map_err(|_| ClockError::InvalidResponse)?;
-        SYNC_UNIX_SECONDS.store(sample.unix_seconds, Ordering::Relaxed);
-        SYNC_TICKS.store(Instant::now().ticks(), Ordering::Relaxed);
-        SYNCHRONIZED.store(true, Ordering::Relaxed);
+        // Publish both fields coherently in a single critical section.
+        let anchor = ClockAnchor {
+            unix_seconds: sample.unix_seconds,
+            ticks: Instant::now().ticks(),
+        };
+        critical_section::with(|cs| ANCHOR.replace(cs, Some(anchor)));
         Ok(())
     })
     .await
