@@ -28,7 +28,7 @@ This is the MicroPython equivalent of the Rust WoofDuino project for the Raspber
 
 ## Configuration
 
-Before running, copy `config.template.py` to `config.py` and fill in your credentials. **Upload the complete `config.py` to the device — it is mandatory**: `main.py` imports it at startup and aborts if missing, and timing constants are read from it when functions are defined. Keep every template line (`TELEGRAM_MESSAGE`, `DELAY_SHORT`, `DELAY_LONG`, `ERROR_BLINK_DELAY`, `WIFI_RETRY_DELAY`, `MAX_WIFI_RETRIES`, `WIFI_CONNECT_TIMEOUT_MS`, `HTTPS_TIMEOUT_S`), not just the credentials below. `config.py` is gitignored — never commit it; `main.py` imports from it:
+Before running, copy `config.template.py` to `config.py` and fill in your credentials. **Upload the complete `config.py` to the device — it is mandatory**: `main.py` imports it at startup and aborts if missing, and timing constants are read from it when functions are defined. Keep every template line (`TELEGRAM_MESSAGE`, `DELAY_SHORT`, `DELAY_LONG`, `ERROR_BLINK_DELAY`, `WIFI_RETRY_DELAY`, `MAX_WIFI_RETRIES`, `WIFI_CONNECT_TIMEOUT_MS`, `HTTPS_TIMEOUT_S`), not just the credentials below. `config.py` is gitignored — never commit it; `main.py` imports from it. **Also upload the root CA** `../certs/telegram_root_ca.der` as `ca.der` — every Telegram send reads it for TLS certificate verification:
 
 ```python
 # WiFi Configuration
@@ -59,12 +59,13 @@ TELEGRAM_MESSAGE = "Your custom message"
    - Copy the MicroPython `.uf2` file to the RP2350 drive
    - The Pico will reboot automatically
 
-2. **Upload both files (`config.py` is mandatory):**
-   - Use Thonny IDE, mpremote, or ampy to upload `config.py` and `main.py`
+2. **Upload all three files (all mandatory):** `config.py`, `ca.der` (the root CA from `../certs/telegram_root_ca.der`) and `main.py`
+   - Use Thonny IDE, mpremote, or ampy to upload all three
    - With Thonny:
      - Open Thonny IDE
      - Select "MicroPython (Raspberry Pi Pico)" as interpreter
      - Open `config.py`, click "Save", choose "Raspberry Pi Pico", save as `config.py`
+     - Upload `../certs/telegram_root_ca.der` as `ca.der` (binary — use mpremote if Thonny refuses)
      - Repeat for `main.py`, saving as `main.py`
 
 3. **Run the script:**
@@ -84,8 +85,9 @@ main.main()
 ### Using mpremote
 
 ```bash
-# Upload both files (config.py is mandatory)
+# Upload all three files (all mandatory)
 mpremote cp config.py :config.py
+mpremote cp ../certs/telegram_root_ca.der :ca.der
 mpremote cp main.py :main.py
 
 # Run the script
@@ -95,8 +97,9 @@ mpremote run main.py
 ### Using ampy
 
 ```bash
-# Upload both files (config.py is mandatory)
+# Upload all three files (all mandatory)
 ampy --port COM3 put config.py
+ampy --port COM3 put ../certs/telegram_root_ca.der ca.der
 ampy --port COM3 put main.py
 
 # Connect to REPL
