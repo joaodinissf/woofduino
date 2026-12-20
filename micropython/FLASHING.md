@@ -55,16 +55,10 @@ You have several options for uploading Python scripts:
 pip install mpremote
 ```
 
-**Usage:**
+**Usage** (device inspection only — file uploads are covered in Step 5, after configuration):
 ```bash
 # List connected devices
 mpremote connect list
-
-# Upload a file
-mpremote connect COM3 cp main.py :main.py
-
-# Run a script
-mpremote connect COM3 run main.py
 
 # Access REPL
 mpremote connect COM3 repl
@@ -79,16 +73,10 @@ mpremote connect COM3 repl
 pip install adafruit-ampy
 ```
 
-**Usage:**
+**Usage** (device inspection only — file uploads are covered in Step 5, after configuration):
 ```bash
-# Upload a file
-ampy --port COM3 put main.py
-
 # List files on device
 ampy --port COM3 ls
-
-# Run a script (requires REPL connection)
-ampy --port COM3 run main.py
 ```
 
 ### Option D: rshell (Advanced Users)
@@ -98,14 +86,12 @@ ampy --port COM3 run main.py
 pip install rshell
 ```
 
-**Usage:**
+**Usage** (device inspection only — file uploads are covered in Step 5, after configuration):
 ```bash
 # Connect to device
 rshell -p COM3
 
 # Inside rshell:
-cp config.py /pyboard/
-cp main.py /pyboard/
 ls /pyboard/
 repl
 ```
@@ -134,18 +120,16 @@ repl
 
 ## Step 5: Upload the Script
 
-**Both `config.py` and `main.py` must be uploaded** — `main.py` cannot start without `config.py` on the device.
+**Three files must be uploaded before the first boot: `config.py`, `ca.der` and `main.py`** — `main.py` cannot start without `config.py`, and every Telegram send reads the root CA from `ca.der` (copy `certs/telegram_root_ca.der` from the repository root; from this directory it is `../certs/telegram_root_ca.der`). On an empty device, a missing `ca.der` makes every send fail even with valid credentials.
 
 ### Using Thonny:
 
-1. Open `config.py` in Thonny
-2. Make sure you're connected to the Pico (bottom-right corner should show "MicroPython (Raspberry Pi Pico)")
-3. Click `File` > `Save as...`
-4. Choose "Raspberry Pi Pico"
-5. Save as `config.py`
-6. Repeat for `main.py`: open `main.py`, `File` > `Save as...`, "Raspberry Pi Pico", save as `main.py` (this will run automatically on boot)
-7. Press the STOP button (if running) then RUN button to test
-8. Or press Ctrl+D in the Shell to soft reset
+1. Make sure you're connected to the Pico (bottom-right corner should show "MicroPython (Raspberry Pi Pico)")
+2. Open `config.py`, click `File` > `Save as...`, choose "Raspberry Pi Pico", save as `config.py`
+3. Upload the CA certificate: open `../certs/telegram_root_ca.der`, `File` > `Save as...`, "Raspberry Pi Pico", save as `ca.der` (binary file — if Thonny refuses to handle it, use the mpremote command below)
+4. Repeat for `main.py`: open `main.py`, `File` > `Save as...`, "Raspberry Pi Pico", save as `main.py` (this will run automatically on boot)
+5. Press the STOP button (if running) then RUN button to test
+6. Or press Ctrl+D in the Shell to soft reset
 
 ### Using mpremote:
 
@@ -153,8 +137,9 @@ repl
 # Navigate to the micropython folder
 cd micropython
 
-# Upload the config (mandatory) and the main script
+# Upload all three files (all mandatory, in this order)
 mpremote connect COM3 cp config.py :config.py
+mpremote connect COM3 cp ../certs/telegram_root_ca.der :ca.der
 mpremote connect COM3 cp main.py :main.py
 
 # Reset the device to run
@@ -164,11 +149,25 @@ mpremote connect COM3 reset
 ### Using ampy:
 
 ```bash
-# Upload both files (config.py is mandatory)
+# Upload all three files (all mandatory, in this order)
 ampy --port COM3 put config.py
+ampy --port COM3 put ../certs/telegram_root_ca.der ca.der
 ampy --port COM3 put main.py
 
 # Reset device (unplug and replug, or use REPL)
+```
+
+### Using rshell:
+
+```bash
+# From the micropython directory
+rshell -p COM3
+
+# Inside rshell — upload all three files (all mandatory, in this order)
+cp config.py /pyboard/config.py
+cp ../certs/telegram_root_ca.der /pyboard/ca.der
+cp main.py /pyboard/main.py
+ls /pyboard/
 ```
 
 ## Step 6: Run and Test
@@ -272,8 +271,9 @@ pip install mpremote thonny
 
 # Flash firmware (drag .uf2 file while in BOOTSEL mode)
 
-# Upload both files (config.py is mandatory)
+# Upload all three files (all mandatory)
 mpremote connect COM3 cp config.py :config.py
+mpremote connect COM3 cp ../certs/telegram_root_ca.der :ca.der
 mpremote connect COM3 cp main.py :main.py
 
 # View output
