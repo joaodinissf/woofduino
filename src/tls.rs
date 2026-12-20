@@ -344,6 +344,16 @@ impl<'a> SendIo for ProdIo<'a> {
             .map_err(|_| FlowError::Transport)
     }
 
+    async fn flush(&mut self) -> Result<(), FlowError> {
+        // B1: sends the buffered TLS record(s) and — with the default
+        // FlushPolicy::Strict — flushes the transport, so the complete
+        // request is on the wire before the response read begins.
+        let tls = self.tls.as_mut().ok_or(FlowError::Transport)?;
+        embedded_io_async::Write::flush(tls)
+            .await
+            .map_err(|_| FlowError::Transport)
+    }
+
     async fn read_response(
         &mut self,
         head_buf: &mut [u8],

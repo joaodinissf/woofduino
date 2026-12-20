@@ -175,6 +175,13 @@ pub trait SendIo {
     async fn handshake(&mut self, server_name: &str) -> Result<(), FlowError>;
     /// Write all bytes (the POST). Called at most once per flow.
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), FlowError>;
+    /// Flush the authenticated stream so the complete request is
+    /// transmitted before any response read (B1). embedded-tls buffers
+    /// application data in its record write buffer and embedded-io-async's
+    /// `write_all` only loops writes — without this flush the peer may
+    /// never receive the request. On failure, delivery is UNCERTAIN: the
+    /// flow returns without reading the response or retrying the POST.
+    async fn flush(&mut self) -> Result<(), FlowError>;
     /// Read the response head into `head_buf` and the body into
     /// `body_buf`, enforcing framing and capacity rules (A2).
     async fn read_response(
@@ -301,6 +308,16 @@ pub async fn run_send_flow<IO: SendIo, const BODY_CAP: usize>(
 
     // The single POST. Never retried.
     io.write_all(&scratch[..req_len]).await?;
+
+    // B1: flush the authenticated stream before the first response read.
+    // embedded-tls buffers application bytes in its record write buffer
+    // (asynch.rs write() appends; flush() sends the record), and
+    // embedded-io-async 0.7's write_all only loops writes — the previous
+    // reqwless send() explicitly flushed here. This await stays inside the
+    // deadline via the production with_timeout wrapper, and the pre-success
+    // deadline check below still applies. A flush failure propagates as an
+    // error: delivery is UNCERTAIN and the POST is never replayed.
+    io.flush().await?;
 
     let info = io.read_response(scratch, body_buf).await?;
 
