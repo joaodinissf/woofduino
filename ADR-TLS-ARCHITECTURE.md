@@ -223,3 +223,69 @@ existing tests.
   contains it without forking cyw43-pio's HAL dependency.
 - Heap OOM behavior inside the `rsa` crate is an abort, not a recoverable
   error; sizing must be validated by measurement.
+
+## 10. Round-4 review fixes (R7/R8/R9/H2/M7) — status
+
+Addressed after the independent round-4 review (see PR #2 threads):
+
+- **R7 (SNTP wire format)**: `src/ntp.rs` now decodes the transmit
+  timestamp as RFC 5905 fixed-point — 32-bit seconds word (bytes 40..44)
+  plus 32-bit fraction word (44..48) — instead of one 64-bit seconds
+  value. The 2036 era rollover is resolved by testing era candidates
+  against the 2024..=2100 plausibility window (shorter than one era, so
+  at most one candidate fits; an ambiguity guard returns None anyway).
+  The full 64-bit originate nonce comparison is preserved. Response
+  validation gained LI=3 (server unsynchronized) and version != 3/4
+  rejections. Verified by 22 standalone `rustc --test` host tests with
+  independently wire-encoded fixtures (ordinary timestamps, nonzero
+  fraction, both sides of the rollover, window boundaries, out-of-window
+  rejections), including the reviewer's reproduction case
+  (seconds=3976214400, fraction=0 -> Unix 1767225600).
+- **R8 (AtomicU64 unsupported on thumbv8m.main-none-eabihf)**: clock
+  storage in `src/clock.rs` replaced with
+  `critical_section::Mutex<RefCell<Option<ClockAnchor>>>` (Copy anchor:
+  unix seconds + monotonic ticks). `None` is the explicit unsynchronized
+  state; both fields are published and copied out inside single short
+  critical sections, so readers never observe a torn anchor; the
+  elapsed-time arithmetic runs outside the critical section and no
+  critical section is held across an await. No `core::sync::atomic`
+  remains in `src/`. The critical-section impl comes from embassy-rp's
+  `critical-section-impl` feature; the pinned embedded-tls revision uses
+  portable-atomic for its own atomics. TLS still fails closed without a
+  synchronized clock (unchanged gate in `src/tls.rs`).
+- **R9 (missing embassy-net udp feature)**: `udp` added to the direct
+  embassy-net dependency (required by the SNTP UdpSocket). Verified with
+  `cargo tree --locked --offline --target thumbv8m.main-none-eabihf -e
+  features -i embassy-net` showing `embassy-net feature "udp"`.
+- **H2 (MicroPython poll-timeout race)**: `_wait_connect` now computes
+  the remaining budget once per iteration and rejects nonpositive values
+  BEFORE polling, eliminating the race between the deadline check and
+  the timeout passed to `poll()` (a negative timeout can wait
+  indefinitely on some ports). Regression test proven to fail on the
+  previous code (recorded poll timeout -2000) and pass on the fix;
+  full MicroPython suite 69/69.
+- **M7 (chunked truncation misclassified)**: body-read errors are now
+  classified through an honest table (`telegram_util.rs`,
+  `classify_body_read_failure`) keyed on the framing taken from
+  reqwless's public `BodyReader` enum. Fixed-length + BufferTooSmall ->
+  Incomplete (capacity impossible by construction); close-delimited +
+  BufferTooSmall -> Capacity (library one-byte probe); chunked +
+  BufferTooSmall -> new `CapacityOrIncomplete` variant, because
+  reqwless 0.14 returns the same error for a full buffer and for EOF
+  mid-chunk-data and the public API cannot distinguish them. EOF in the
+  chunk-size line (Network/ConnectionAborted) and in the chunk-ending
+  CRLF (ConnectionAborted) classify as Incomplete. Verified by 12
+  standalone host tests covering the full decision table.
+
+Reassessment of the complete TLS/clock path after these fixes: the
+fail-closed authentication flow is unchanged (clock gate, then
+handshake, then HTTP over the already-authenticated stream only); the
+SNTP decode fix makes certificate date validation meaningful; the
+critical-section clock storage is target-safe by construction; the udp
+feature enables the SNTP socket. Independently verified: all of the
+above by standalone host tests, rustfmt, locked offline cargo tree, and
+source inspection against the pinned revisions. Still pending: ARM
+compilation of the whole graph, linker/map and memory measurement, and
+all hardware tests (section 8) — the build hold (Kaspersky
+INC000018810208) remains in effect. M2 (cyw43-pio cold-boot
+validation) remains pending physical hardware.
