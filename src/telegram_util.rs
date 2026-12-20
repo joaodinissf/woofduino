@@ -606,6 +606,13 @@ pub fn inspect_headers<'a>(
                 _ => content_length = Some(n),
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // A2 round 6: ANY repeated Transfer-Encoding field is rejected.
+            // Repeated field lines combine as a list (RFC 9110 section 5.2)
+            // and RFC 9112 section 6.1 prohibits applying chunked twice —
+            // this includes identical duplicates and mixed-case field names.
+            if te_present {
+                return Err(HeaderError::UnsupportedTransferEncoding);
+            }
             te_present = true;
             let v = core::str::from_utf8(value)
                 .map_err(|_| HeaderError::UnsupportedTransferEncoding)?;
@@ -884,13 +891,28 @@ mod tests {
             inspect(&[("Transfer-Encoding", "gzip")]),
             Err(HeaderError::UnsupportedTransferEncoding)
         );
-        // Identical duplicate TE headers are consolidated.
+        // A2 round 6: ANY second TE field is rejected — repeated field
+        // lines combine as a list (RFC 9110 §5.2) and chunked may not be
+        // applied twice (RFC 9112 §6.1), even when identical.
         assert_eq!(
             inspect(&[
                 ("Transfer-Encoding", "chunked"),
                 ("Transfer-Encoding", "chunked")
             ]),
-            Ok(HeaderInspection::Chunked)
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
+        // Mixed-case field names are the same field.
+        assert_eq!(
+            inspect(&[
+                ("Transfer-Encoding", "chunked"),
+                ("transfer-encoding", "chunked")
+            ]),
+            Err(HeaderError::UnsupportedTransferEncoding)
+        );
+        // Single-line duplicate form is equally rejected.
+        assert_eq!(
+            inspect(&[("Transfer-Encoding", "chunked, chunked")]),
+            Err(HeaderError::UnsupportedTransferEncoding)
         );
         // Conflicting duplicate TE headers are rejected.
         assert_eq!(
