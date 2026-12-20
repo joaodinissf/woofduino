@@ -213,7 +213,10 @@ host-date dependence):
   committed ASCII ordering, so committed import blocks are preserved
   as-is; all new files are rustfmt-formatted.
 
-## 8. Verification status (updated after the authorized builds, `a8b1ce1`)
+## 8. Original logging-enabled builds (`a8b1ce1`) and hardware checklist
+
+These measurements predate optional logging. See section 11 for the
+current default firmware.
 
 **Done — compile and link (both profiles, `thumbv8m.main-none-eabihf`,
 `--locked --offline`, fresh isolated target dir, Kaspersky enabled,
@@ -340,11 +343,9 @@ SNTP decode fix makes certificate date validation meaningful; the
 critical-section clock storage is target-safe by construction; the udp
 feature enables the SNTP socket. Independently verified: all of the
 above by standalone host tests, rustfmt, locked offline cargo tree, and
-source inspection against the pinned revisions. Still pending: ARM
-compilation of the whole graph, linker/map and memory measurement, and
-all hardware tests (section 8) — the build hold (Kaspersky
-INC000018810208) remains in effect. M2 (cyw43-pio cold-boot
-validation) remains pending physical hardware.
+source inspection against the pinned revisions. Sections 8 and 11
+record ARM build results. Hardware tests, including M2 cold-boot
+validation, remain pending.
 
 ## 11. Optional diagnostic logging (defmt cargo feature, disabled by default)
 
@@ -393,5 +394,30 @@ crates). `cargo build --features defmt` compiles logging in.
   call-site shape compiled clean under `-D warnings` in disabled mode;
   existing standalone suites (ntp 22/22, telegram_util 12/12, tls_gate
   2/2, config_validate 18/18) and MicroPython suites re-run clean.
-  **Actual ARM compilation of both configurations remains pending**
-  (build hold); see the PR description for the exact commands.
+
+### Default ARM build verification
+
+Both profiles compiled and linked for `thumbv8m.main-none-eabihf` in a
+fresh target directory with `--locked --offline` and default features.
+The first debug build flagged the HTTP status field as unread. The
+field is retained for diagnostics with a lint expectation on that
+variant only when logging is disabled. Neither final build emitted
+project warnings. Cargo still reports a future compatibility issue in
+`proc-macro-error2` 2.0.1.
+
+| ELF section totals (bytes) | Debug | Release |
+| --- | ---: | ---: |
+| Flash (text + data) | 1,790,144 | 756,216 |
+| Static RAM (data + BSS) | 104,880 | 104,880 |
+
+Compared with the previous logging-enabled release, this saves 10,604
+bytes of flash and 1,080 bytes of static RAM. The release ELF includes
+the 32 KiB allocator pool in BSS. The stack region from `0x200199b0`
+to `0x20080000` spans 419,408 bytes (409.6 KiB). Peak stack and heap
+usage still require hardware measurements.
+
+Both ELFs contain the pinned root certificate, one panic entry point
+and 16 unique crypto driver symbols. Neither has defmt or RTT logger
+symbols. The default dependency graph and build directory contain no
+defmt, thiserror or Dalek packages or artifacts. Compilation with
+`--features defmt` after the feature split remains pending.

@@ -120,6 +120,10 @@ impl TelegramCtx {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TelegramError {
     Timeout,
+    #[cfg_attr(
+        not(feature = "defmt"),
+        expect(dead_code, reason = "only diagnostic builds display the HTTP status")
+    )]
     Http(u16),
     /// Genuine buffer capacity exhaustion (M7).
     Capacity,
