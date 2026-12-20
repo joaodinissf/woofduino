@@ -93,7 +93,7 @@ pub fn json_escaped_len(s: &str) -> usize {
 /// Nesting depth cap so hostile input cannot exhaust the stack.
 const MAX_DEPTH: usize = 32;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 enum JsonValue {
     Null,
     Bool(bool),
@@ -260,9 +260,10 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    /// Parse `{ ... }`. When `is_root`, record the last top-level "ok" value's
-    /// boolean-ness in `root_ok` (duplicate keys: last wins, like serde_json).
-    fn parse_object(&mut self, root_ok: &mut Option<bool>, is_root: bool) -> Option<()> {
+    /// Parse `{ ... }`. When `is_root`, record the last top-level "ok" value
+    /// in `root_ok` (duplicate keys: last wins, like serde_json); `None`
+    /// means the key was not seen.
+    fn parse_object(&mut self, root_ok: &mut Option<JsonValue>, is_root: bool) -> Option<()> {
         self.expect(b'{')?;
         self.ws();
         if self.peek() == Some(b'}') {
@@ -278,7 +279,7 @@ impl<'a> JsonParser<'a> {
             self.expect(b':')?;
             let value = self.parse_value()?;
             if is_root && key == b"\"ok\"" {
-                *root_ok = Some(matches!(value, JsonValue::Bool(true)));
+                *root_ok = Some(value);
             }
             self.ws();
             match self.peek()? {
@@ -314,31 +315,63 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Tri-state classification of a Telegram Bot API JSON response (M7 round 3):
+/// distinguishes an explicit Telegram rejection (`ok:false`) from malformed
+/// or incomplete JSON, which the boolean `telegram_ok` cannot.
+#[derive(PartialEq, Eq, Debug)]
+pub enum TelegramReply {
+    /// Valid JSON, root object, top-level `"ok"` is the boolean `true`.
+    Accepted,
+    /// Valid JSON, root object, top-level `"ok"` is the boolean `false`
+    /// (explicit Telegram rejection, e.g. bad chat_id).
+    Rejected,
+    /// Unparseable JSON, non-object root, missing/non-boolean top-level
+    /// `"ok"`, or trailing garbage — the reply cannot be trusted.
+    Malformed,
+}
+
+/// Parse the root object and return the top-level `"ok"` value:
+/// `None` = malformed input, `Some(None)` = no top-level `"ok"` key,
+/// `Some(Some(v))` = top-level `"ok"` has value `v`.
+fn parse_root_ok(body: &str) -> Option<Option<JsonValue>> {
+    let mut p = JsonParser::new(body.as_bytes());
+    p.ws();
+    // The root value must be an object.
+    if p.peek() != Some(b'{') {
+        return None;
+    }
+    p.depth = 1;
+    let mut root_ok: Option<JsonValue> = None;
+    if p.parse_object(&mut root_ok, true).is_none() {
+        return None;
+    }
+    p.ws();
+    // Only whitespace may follow the root value.
+    if p.i != p.b.len() {
+        return None;
+    }
+    Some(root_ok)
+}
+
+/// Classify a Telegram Bot API JSON response (M7 round 3).
+pub fn telegram_reply(body: &str) -> TelegramReply {
+    match parse_root_ok(body) {
+        Some(Some(JsonValue::Bool(true))) => TelegramReply::Accepted,
+        Some(Some(JsonValue::Bool(false))) => TelegramReply::Rejected,
+        _ => TelegramReply::Malformed,
+    }
+}
+
 /// Check the top-level `"ok"` field of a Telegram Bot API JSON response.
 /// Returns true only when the ENTIRE input is valid JSON, the root value is
 /// an object, and its top-level `"ok"` is the boolean `true`. Nested `"ok"`
 /// fields, `"ok": false`, non-boolean values, malformed JSON (trailing
 /// commas, mismatched delimiters, missing values, bad escapes), depth bombs
 /// and trailing garbage all return false. HTTP status must be checked
-/// separately by the caller.
+/// separately by the caller. Equivalent to
+/// `telegram_reply(body) == TelegramReply::Accepted`.
 pub fn telegram_ok(body: &str) -> bool {
-    let mut p = JsonParser::new(body.as_bytes());
-    p.ws();
-    // The root value must be an object.
-    if p.peek() != Some(b'{') {
-        return false;
-    }
-    p.depth = 1;
-    let mut root_ok: Option<bool> = None;
-    if p.parse_object(&mut root_ok, true).is_none() {
-        return false;
-    }
-    p.ws();
-    // Only whitespace may follow the root value.
-    if p.i != p.b.len() {
-        return false;
-    }
-    matches!(root_ok, Some(true))
+    matches!(telegram_reply(body), TelegramReply::Accepted)
 }
 
 #[cfg(test)]
@@ -405,6 +438,34 @@ mod tests {
         assert!(!telegram_ok("{\"ok\":true,\"result\":}")); // missing value
         assert!(!telegram_ok("[\"ok\":true]")); // colon inside array / root not object
         assert!(!telegram_ok("{\"ok\":true bad}")); // missing comma
+    }
+
+    #[test]
+    fn reply_tri_state_classification() {
+        // M7 round 3: explicit rejection is distinguishable from malformed.
+        assert_eq!(telegram_reply("{\"ok\":true}"), TelegramReply::Accepted);
+        assert_eq!(
+            telegram_reply("{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request\"}"),
+            TelegramReply::Rejected
+        );
+        // Malformed inputs (incl. the round-2 reviewer cases).
+        assert_eq!(telegram_reply("{\"ok\":true,}"), TelegramReply::Malformed);
+        assert_eq!(telegram_reply("{\"ok\":true]"), TelegramReply::Malformed);
+        assert_eq!(telegram_reply("not json"), TelegramReply::Malformed);
+        assert_eq!(telegram_reply("{\"ok\":true"), TelegramReply::Malformed);
+        assert_eq!(telegram_reply(""), TelegramReply::Malformed);
+        // Valid JSON but no usable top-level ok.
+        assert_eq!(telegram_reply("{\"result\":{}}"), TelegramReply::Malformed);
+        assert_eq!(telegram_reply("{\"ok\":1}"), TelegramReply::Malformed);
+        assert_eq!(
+            telegram_reply("{\"nested\":{\"ok\":true}}"),
+            TelegramReply::Malformed
+        );
+        assert_eq!(telegram_reply("[{\"ok\":true}]"), TelegramReply::Malformed);
+        // telegram_ok remains equivalent to Accepted.
+        assert!(telegram_ok("{\"ok\":true}"));
+        assert!(!telegram_ok("{\"ok\":false}"));
+        assert!(!telegram_ok("{\"ok\":true,}"));
     }
 
     #[test]
