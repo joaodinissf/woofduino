@@ -1,7 +1,17 @@
 # ADR: TLS architecture remediation (R1 + C2)
 
-Status: implemented at source level, **not yet compile- or hardware-verified**
-(builds remain paused for the Kaspersky investigation INC000018810208).
+**Software validation passed. Physical validation is pending.**
+[Linux CI](https://github.com/joaodinissf/woofduino/actions/runs/50625286331)
+passed the host suites and linked default debug and release firmware at
+`9cac72a` with dummy settings. Earlier verification notes below describe
+individual review rounds. Native Windows builds and optional diagnostic
+builds remain on hold.
+
+The hardware checklist in section 8 is tracked in
+[R1, Rust TLS and memory](https://github.com/joaodinissf/woofduino/issues/3),
+[C2, authentication and time checks](https://github.com/joaodinissf/woofduino/issues/4)
+and [M2, radio cold starts](https://github.com/joaodinissf/woofduino/issues/5).
+
 Date: 2026-12-20. Supersedes the reqwless-integrated TLS provider.
 
 ## 1. Selected architecture and rationale
