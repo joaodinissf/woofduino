@@ -15,6 +15,13 @@ mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
 
+// `#[macro_use]` must stay at the top of the module list: in a
+// logging-disabled build it brings src/logging.rs's no-op macros into
+// textual scope for this module and every module declared after it (see
+// src/logging.rs). In a `defmt` build those definitions are compiled out
+// and the macros come from `use defmt::*` below instead.
+#[macro_use]
+mod logging;
 mod clock;
 mod ntp;
 mod rng;
@@ -24,6 +31,7 @@ mod tls_gate;
 
 use cyw43::{aligned_bytes, Control};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
+#[cfg(feature = "defmt")]
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_net::{Config, Stack, StackResources};
@@ -35,7 +43,13 @@ use embassy_rp::pio::{InterruptHandler, Pio};
 use embassy_rp::trng::{Config as TrngConfig, Trng};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
+// Single panic handler in BOTH configurations (panic-probe): without the
+// `defmt` feature it ignores the panic message and triggers a HardFault;
+// with it (print-defmt) the message is printed over defmt/RTT.
+use panic_probe as _;
+// RTT transport + global defmt logger, only when logging is compiled in.
+#[cfg(feature = "defmt")]
+use defmt_rtt as _;
 
 // Link the embassy-crypto software drivers. This crate only registers
 // unitrait driver implementations (Sha256, HmacSha256, Aes128Gcm, P-256
@@ -198,12 +212,14 @@ async fn woofduino(
                 info!("Joined Wi-Fi!");
                 joined = true;
             }
-            Ok(Err(e)) => {
+            Ok(Err(_e)) => {
                 // H3 round 3: cyw43's "defmt" feature is removed (its debug
                 // logs could expose the WiFi passphrase); JoinError still
                 // implements core::fmt::Debug unconditionally, so log it
-                // via Debug2Format.
-                warn!("join failed: {:?}", defmt::Debug2Format(&e));
+                // via Debug2Format when the `defmt` feature is enabled.
+                // `_e` is underscore-prefixed because it is used only
+                // inside this log call (see src/logging.rs).
+                warn!("join failed: {:?}", defmt::Debug2Format(&_e));
             }
             Err(_) => {
                 warn!("join timed out after {}s", WIFI_JOIN_TIMEOUT_S);
@@ -230,8 +246,10 @@ async fn woofduino(
         let mut dhcp_ok = false;
         loop {
             if stack.is_config_up() {
-                let cfg = stack.config_v4().unwrap();
-                info!("Got IP: {:?}", cfg.address);
+                // `_cfg` is used only inside the log call below (see
+                // src/logging.rs); the query itself stays unconditional.
+                let _cfg = stack.config_v4().unwrap();
+                info!("Got IP: {:?}", _cfg.address);
                 dhcp_ok = true;
                 break;
             }
@@ -259,8 +277,9 @@ async fn woofduino(
             .await
             {
                 Ok(Ok(())) => info!("Clock synchronized via SNTP"),
-                Ok(Err(e)) => {
-                    warn!("Clock sync failed: {:?}", e);
+                Ok(Err(_e)) => {
+                    // `_e` is used only inside this log call (src/logging.rs).
+                    warn!("Clock sync failed: {:?}", _e);
                     error = true;
                 }
                 Err(_) => {
@@ -278,8 +297,10 @@ async fn woofduino(
                         info!("Telegram message sent!");
                         blink_n_times(control, 4, delay_short, delay_long).await;
                     }
-                    Err(e) => {
-                        warn!("Failed to send Telegram message: {:?}", e);
+                    Err(_e) => {
+                        // `_e` is used only inside this log call
+                        // (src/logging.rs).
+                        warn!("Failed to send Telegram message: {:?}", _e);
                         error = true;
                     }
                 }

@@ -18,6 +18,10 @@
 //! Common-Name fallback — is not part of the build). See
 //! ADR-TLS-ARCHITECTURE.md.
 
+// Logging-disabled builds get the no-op macros from `#[macro_use]
+// mod logging;` in main.rs (textual scope); enabled builds import
+// defmt's macros here. Call sites are identical in both configurations.
+#[cfg(feature = "defmt")]
 use defmt::*;
 use embassy_net::Stack;
 use embassy_net::dns::DnsSocket;
@@ -111,7 +115,9 @@ impl TelegramCtx {
     }
 }
 
-#[derive(defmt::Format)]
+// `Format` is derived only when diagnostic logging is compiled in (see
+// src/logging.rs); log arguments are discarded unevaluated otherwise.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TelegramError {
     Timeout,
     Http(u16),
