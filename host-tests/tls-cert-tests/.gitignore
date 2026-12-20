@@ -1,0 +1,6 @@
+# Host-test build artifacts and fixture generation state
+/target/
+/fixtures/work/
+# PEM copies are regenerable generation intermediates; the tests consume
+# only the .der certificates and .key files (see fixtures/README.md).
+/fixtures/*.pem
