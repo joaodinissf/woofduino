@@ -139,7 +139,7 @@ async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), Clo
         // Publish both fields coherently in a single critical section.
         let anchor = ClockAnchor {
             unix_seconds: sample.unix_seconds,
-            ticks: Instant::now().ticks(),
+            ticks: Instant::now().as_ticks(),
         };
         critical_section::with(|cs| ANCHOR.replace(cs, Some(anchor)));
         Ok(())
