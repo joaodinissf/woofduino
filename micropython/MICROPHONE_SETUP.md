@@ -82,8 +82,8 @@ Note: the exact midpoint varies with board, ADC reference and supply voltage —
 
 The `microphone_test.py` script includes several modes:
 
-#### 1. Continuous Monitoring (Default)
-Shows a real-time bar graph of sound levels:
+#### 1. Continuous Monitoring
+Prints raw ADC and voltage readings (1,000 samples by default):
 ```python
 import microphone_test
 microphone_test.monitor_continuous()
@@ -97,7 +97,7 @@ microphone_test.monitor_threshold(threshold=10000)
 ```
 
 #### 3. Statistics Mode
-Collects min/max/average over 10 seconds:
+Collects min/max/average over 10 seconds and displays the level bar:
 ```python
 import microphone_test
 microphone_test.monitor_statistics(duration_seconds=10)
