@@ -374,6 +374,86 @@ pub fn telegram_ok(body: &str) -> bool {
     matches!(telegram_reply(body), TelegramReply::Accepted)
 }
 
+// ---------------------------------------------------------------------------
+// M7 round 4: honest body-read failure classification.
+//
+// reqwless 0.14 collapses several distinct body-read failures into the same
+// public error values (verified against the cached 0.14.0 sources,
+// src/response/chunked.rs + src/response/mod.rs):
+//
+// - EOF in the chunk-size line  -> Error::Network(ErrorKind::ConnectionAborted)
+// - EOF in the chunk-ending CRLF -> Error::ConnectionAborted
+// - EOF mid-chunk-DATA          -> the raw read returns Ok(0), read_to_end
+//                                  stops, is_done() is false, and the catch-all
+//                                  arm returns Error::BufferTooSmall
+// - buffer genuinely full with more data pending (any framing) ->
+//                                  Error::BufferTooSmall
+//
+// So for CHUNKED bodies, BufferTooSmall is genuinely ambiguous between
+// "capacity exhausted" and "peer truncated mid-chunk": the public API cannot
+// distinguish them. We classify that combination honestly as
+// CapacityOrIncomplete instead of guessing. For the other framings the
+// library's behavior makes BufferTooSmall unambiguous:
+//
+// - FixedLength: the caller slices the buffer to the pre-checked content
+//   length, so capacity exhaustion is impossible by construction and
+//   BufferTooSmall can only mean premature EOF -> Incomplete.
+// - CloseDelimited (ToEnd): the library probes one byte beyond the buffer
+//   cap; BufferTooSmall only fires when more data is actually pending, so
+//   it unambiguously means capacity exhaustion -> Capacity.
+// ---------------------------------------------------------------------------
+
+/// HTTP response body framing, determined from reqwless's public
+/// `response::BodyReader` enum before reading.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum Framing {
+    FixedLength,
+    Chunked,
+    CloseDelimited,
+}
+
+/// The reqwless error categories that can surface from a body read,
+/// collapsed to what the classification table needs.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum BodyReadErrorKind {
+    BufferTooSmall,
+    /// Error::ConnectionAborted (EOF in the chunk-ending CRLF).
+    ConnectionAborted,
+    /// Error::Network(ErrorKind::ConnectionAborted) (EOF in the chunk-size
+    /// line).
+    NetworkConnectionAborted,
+    Codec,
+    Network,
+    Other,
+}
+
+/// Honest classification of a body-read failure.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum BodyReadFailure {
+    Capacity,
+    Incomplete,
+    Malformed,
+    Transport,
+    /// Chunked + BufferTooSmall: the public API cannot distinguish genuine
+    /// capacity exhaustion from a peer that truncated mid-chunk-data.
+    CapacityOrIncomplete,
+}
+
+pub fn classify_body_read_failure(framing: Framing, kind: BodyReadErrorKind) -> BodyReadFailure {
+    match kind {
+        BodyReadErrorKind::BufferTooSmall => match framing {
+            Framing::FixedLength => BodyReadFailure::Incomplete,
+            Framing::CloseDelimited => BodyReadFailure::Capacity,
+            Framing::Chunked => BodyReadFailure::CapacityOrIncomplete,
+        },
+        BodyReadErrorKind::ConnectionAborted | BodyReadErrorKind::NetworkConnectionAborted => {
+            BodyReadFailure::Incomplete
+        }
+        BodyReadErrorKind::Codec => BodyReadFailure::Malformed,
+        BodyReadErrorKind::Network | BodyReadErrorKind::Other => BodyReadFailure::Transport,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +575,78 @@ mod tests {
         assert!(!telegram_ok("true"));
         assert!(!telegram_ok("\"ok\""));
         assert!(!telegram_ok("{\"ok\":true}{\"ok\":true}")); // two root values
+    }
+
+    #[test]
+    fn m7_chunked_buffer_too_small_is_ambiguous() {
+        // The reviewer's reproduced case: a chunked response truncated
+        // mid-chunk-data surfaces as BufferTooSmall, exactly like a genuinely
+        // full buffer. The public API cannot distinguish them, so the honest
+        // classification is CapacityOrIncomplete — NOT Capacity.
+        assert_eq!(
+            classify_body_read_failure(Framing::Chunked, BodyReadErrorKind::BufferTooSmall),
+            BodyReadFailure::CapacityOrIncomplete
+        );
+    }
+
+    #[test]
+    fn m7_fixed_length_buffer_too_small_is_incomplete() {
+        // Buffer sliced to the pre-checked content length: capacity
+        // exhaustion is impossible by construction, so BufferTooSmall means
+        // the peer closed early.
+        assert_eq!(
+            classify_body_read_failure(Framing::FixedLength, BodyReadErrorKind::BufferTooSmall),
+            BodyReadFailure::Incomplete
+        );
+    }
+
+    #[test]
+    fn m7_close_delimited_buffer_too_small_is_capacity() {
+        // The library probes one byte beyond the cap; BufferTooSmall only
+        // fires when more data is actually pending.
+        assert_eq!(
+            classify_body_read_failure(Framing::CloseDelimited, BodyReadErrorKind::BufferTooSmall),
+            BodyReadFailure::Capacity
+        );
+    }
+
+    #[test]
+    fn m7_connection_aborted_is_incomplete() {
+        for framing in [
+            Framing::FixedLength,
+            Framing::Chunked,
+            Framing::CloseDelimited,
+        ] {
+            assert_eq!(
+                classify_body_read_failure(framing, BodyReadErrorKind::ConnectionAborted),
+                BodyReadFailure::Incomplete
+            );
+            assert_eq!(
+                classify_body_read_failure(framing, BodyReadErrorKind::NetworkConnectionAborted),
+                BodyReadFailure::Incomplete
+            );
+        }
+    }
+
+    #[test]
+    fn m7_codec_is_malformed_and_network_is_transport() {
+        for framing in [
+            Framing::FixedLength,
+            Framing::Chunked,
+            Framing::CloseDelimited,
+        ] {
+            assert_eq!(
+                classify_body_read_failure(framing, BodyReadErrorKind::Codec),
+                BodyReadFailure::Malformed
+            );
+            assert_eq!(
+                classify_body_read_failure(framing, BodyReadErrorKind::Network),
+                BodyReadFailure::Transport
+            );
+            assert_eq!(
+                classify_body_read_failure(framing, BodyReadErrorKind::Other),
+                BodyReadFailure::Transport
+            );
+        }
     }
 }
