@@ -304,11 +304,15 @@ impl<'a> SendIo for ProdIo<'a> {
             .get_host_by_name(host, AddrType::IPv4)
             .await
             .map_err(|_| FlowError::Connect)?;
+        // The IPv4-only stack accepts SocketAddrV4, not a dual-stack SocketAddr.
+        let core::net::IpAddr::V4(ip) = ip else {
+            return Err(FlowError::Connect);
+        };
         let rx = self.tcp_rx.take().ok_or(FlowError::Connect)?;
         let tx = self.tcp_tx.take().ok_or(FlowError::Connect)?;
         let mut socket = TcpSocket::new(self.stack, rx, tx);
         socket
-            .connect(core::net::SocketAddr::new(ip, port))
+            .connect(core::net::SocketAddrV4::new(ip, port))
             .await
             .map_err(|_| FlowError::Connect)?;
         self.socket = Some(socket);
