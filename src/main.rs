@@ -31,7 +31,7 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use reqwless::client::{HttpClient, TlsConfig, TlsVerify};
 use reqwless::request::{Method, RequestBuilder};
 use static_cell::{ConstStaticCell, StaticCell};
-use telegram_util::{Buf, json_escape_into, telegram_ok};
+use telegram_util::{Buf, TelegramReply, json_escape_into, telegram_reply};
 use {defmt_rtt as _, panic_probe as _};
 
 // H2: bounded waits so a missing AP / DHCP server / hung peer always ends in
@@ -93,11 +93,13 @@ struct TelegramCtx {
     client_state: &'static mut TcpClientState<1, 1024, 1024>,
     rx_buf: &'static mut [u8; RX_BUF_SIZE],
     body_buf: &'static mut [u8; BODY_BUF_SIZE],
-    tls_seed: u64,
+    // C1 round 3: the TRNG itself is stored so EVERY connection — including
+    // connections following failed attempts — draws fresh TLS randomness.
+    trng: Trng<'static, TRNG>,
 }
 
 impl TelegramCtx {
-    fn new(tls_seed: u64) -> Self {
+    fn new(trng: Trng<'static, TRNG>) -> Self {
         static TLS_READ: ConstStaticCell<[u8; TLS_BUF_SIZE]> = ConstStaticCell::new([0; TLS_BUF_SIZE]);
         static TLS_WRITE: ConstStaticCell<[u8; TLS_BUF_SIZE]> = ConstStaticCell::new([0; TLS_BUF_SIZE]);
         static CLIENT_STATE: ConstStaticCell<TcpClientState<1, 1024, 1024>> =
@@ -110,7 +112,7 @@ impl TelegramCtx {
             client_state: CLIENT_STATE.take(),
             rx_buf: RX_BUF.take(),
             body_buf: BODY_BUF.take(),
-            tls_seed,
+            trng,
         }
     }
 }
@@ -119,10 +121,43 @@ impl TelegramCtx {
 enum TelegramError {
     Timeout,
     Http(u16),
+    /// Genuine buffer capacity exhaustion (M7).
     Capacity,
+    /// The peer closed the connection before the response was complete
+    /// (M7 round 3). Delivery of the POST is UNCERTAIN — never auto-retry.
+    Incomplete,
+    /// The response was framed but the payload was not valid, trustworthy
+    /// JSON (M7 round 3).
+    Malformed,
     Rejected,
     Transport,
     Encode,
+}
+
+/// M7 round 3: classify reqwless errors so genuinely different failures
+/// stay distinguishable — reqwless 0.14's read_to_end collapses premature
+/// EOF and capacity exhaustion into the same BufferTooSmall error.
+/// `buffer_too_small_means_capacity` selects the BufferTooSmall mapping:
+/// true when the buffer was filled to capacity (genuine exhaustion), false
+/// when capacity exhaustion was made impossible by construction (buffer
+/// sliced to the pre-checked content length) and BufferTooSmall therefore
+/// means the peer closed early.
+fn classify_reqwless_error(
+    e: reqwless::Error,
+    buffer_too_small_means_capacity: bool,
+) -> TelegramError {
+    match e {
+        reqwless::Error::BufferTooSmall => {
+            if buffer_too_small_means_capacity {
+                TelegramError::Capacity
+            } else {
+                TelegramError::Incomplete
+            }
+        }
+        reqwless::Error::ConnectionAborted => TelegramError::Incomplete,
+        reqwless::Error::Codec => TelegramError::Malformed,
+        _ => TelegramError::Transport,
+    }
 }
 
 #[embassy_executor::main]
@@ -131,12 +166,13 @@ async fn main(spawner: Spawner) {
 
     // C1: draw all security-critical randomness from the RP2350 hardware
     // TRNG — identical boots must not reproduce handshake randomness or
-    // network source-port selection. Independent draws for the network
-    // stack and TLS. (The locked reqwless only accepts a 64-bit TLS seed;
-    // a full-strength seed interface is not available in this version.)
+    // network source-port selection. The network stack gets one draw here;
+    // the TRNG itself moves into TelegramCtx so every TLS connection draws
+    // a fresh seed (C1 round 3). (The locked reqwless only accepts a 64-bit
+    // TLS seed; a full-strength seed interface is not available in this
+    // version.)
     let mut trng = Trng::new(p.TRNG, Irqs, TrngConfig::default());
     let net_seed = trng.blocking_next_u64();
-    let tls_seed = trng.blocking_next_u64();
 
     let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
     let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
@@ -187,7 +223,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(unwrap!(net_task(runner)));
 
     // M8: reusable Telegram resources, initialized once.
-    let mut telegram = TelegramCtx::new(tls_seed);
+    let mut telegram = TelegramCtx::new(trng);
 
     woofduino(&mut control, stack_ref, &mut telegram).await;
 }
@@ -202,15 +238,20 @@ async fn send_telegram_message(
         client_state,
         rx_buf,
         body_buf,
-        tls_seed,
+        trng,
     } = ctx;
+
+    // C1 round 3: fresh TLS randomness for EVERY connection, including
+    // connections following failed attempts — no two handshakes ever share
+    // key material.
+    let tls_seed = trng.blocking_next_u64();
 
     // C2: authenticate Telegram — verify the certificate chain against the
     // embedded Go Daddy Root CA G2 and match the hostname. LIMITATION: the
     // locked reqwless provider uses NoClock, so certificate validity DATES
     // are not checked (chain + hostname are). See CONFIG_SETUP.md.
     let tls_config = TlsConfig::new(
-        *tls_seed,
+        tls_seed,
         &mut **tls_read,
         &mut **tls_write,
         TlsVerify::Certificate {
@@ -257,7 +298,7 @@ async fn send_telegram_message(
         let response = request
             .send(&mut **rx_buf)
             .await
-            .map_err(|_| TelegramError::Transport)?;
+            .map_err(|e| classify_reqwless_error(e, true))?;
 
         let status = response.status.0;
         // H3: log the status only — never dump response bodies (they can
@@ -271,30 +312,56 @@ async fn send_telegram_message(
 
         // M7: bounded response — reject oversized bodies BEFORE reading so a
         // capacity error is distinguishable from a Telegram rejection.
-        if let Some(len) = response.content_length {
+        let expected = response.content_length;
+        if let Some(len) = expected {
             if len > body_buf.len() {
                 warn!("Telegram response too large: {} bytes", len);
                 return Err(TelegramError::Capacity);
             }
         }
 
-        let body_len = response
-            .body()
-            .reader()
-            .read_to_end(&mut **body_buf)
-            .await
-            .map_err(|_| TelegramError::Capacity)?;
+        // M7 round 3: reqwless 0.14's read_to_end returns BufferTooSmall
+        // both for a genuinely oversized body AND for a fixed-length body
+        // that hits raw EOF early (FixedLengthBodyReader.read returns Ok(0)
+        // with bytes still remaining). Slicing the buffer to the announced
+        // length makes capacity exhaustion impossible in the fixed-length
+        // case (the length was pre-checked above), so BufferTooSmall there
+        // can only mean a TRUNCATED response — classified Incomplete, with
+        // delivery uncertain and no automatic POST retry.
+        let body_len = match expected {
+            Some(len) => response
+                .body()
+                .reader()
+                .read_to_end(&mut (**body_buf)[..len])
+                .await
+                .map_err(|e| classify_reqwless_error(e, false))?,
+            None => response
+                .body()
+                .reader()
+                .read_to_end(&mut **body_buf)
+                .await
+                .map_err(|e| classify_reqwless_error(e, true))?,
+        };
         let body_str =
-            core::str::from_utf8(&body_buf[..body_len]).map_err(|_| TelegramError::Transport)?;
+            core::str::from_utf8(&body_buf[..body_len]).map_err(|_| TelegramError::Malformed)?;
 
-        // M4: top-level boolean ok:true (whitespace-tolerant, nested fields
-        // and lookalikes rejected — see telegram_util tests).
-        if telegram_ok(body_str) {
-            info!("Telegram message accepted (ok:true)");
-            Ok(())
-        } else {
-            warn!("Telegram rejected the message or returned malformed JSON");
-            Err(TelegramError::Rejected)
+        // M4/M7 round 3: tri-state classification — an explicit Telegram
+        // rejection (ok:false) is distinguishable from a malformed or
+        // untrustworthy reply (whitespace-tolerant, nested fields and
+        // lookalikes rejected — see telegram_util tests).
+        match telegram_reply(body_str) {
+            TelegramReply::Accepted => {
+                info!("Telegram message accepted (ok:true)");
+                Ok(())
+            }
+            TelegramReply::Rejected => {
+                warn!("Telegram explicitly rejected the message (ok:false)");
+                Err(TelegramError::Rejected)
+            }
+            TelegramReply::Malformed => {
+                warn!("Telegram reply was malformed or untrustworthy JSON");
+                Err(TelegramError::Malformed)
+            }
         }
     })
     .await;
@@ -345,7 +412,11 @@ async fn woofduino(
                 joined = true;
             }
             Ok(Err(e)) => {
-                warn!("join failed: {:?}", e);
+                // H3 round 3: cyw43's "defmt" feature is removed (its debug
+                // logs could expose the WiFi passphrase); JoinError still
+                // implements core::fmt::Debug unconditionally, so log it
+                // via Debug2Format.
+                warn!("join failed: {:?}", defmt::Debug2Format(&e));
             }
             Err(_) => {
                 warn!("join timed out after {}s", WIFI_JOIN_TIMEOUT_S);
