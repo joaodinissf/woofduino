@@ -196,10 +196,20 @@ artifacts in the target dir. Release linker map generated and
 inspected; all five embassy-crypto driver symbol families verified
 linked exactly once via nm (16 unique `_embassy_crypto_*` symbols, no
 duplicates, incl. the hardware-TRNG `_embassy_crypto_rng_fill_bytes`).
-Static memory: release ~749 KiB flash of 2 MiB (36.6%), ~103.4 KiB
-static RAM of 512 KiB (20%) incl. the 32 KiB heap; boundaries
-`__ebss=0x200199f0`, `__sheap=__euninit=0x20019df0` (~440 KiB headroom
-below the stack top). cyw43 driver defmt logging confirmed absent from
+Static memory (release, nm/size-verified): flash consumption is
+text 766,764 B + data 56 B ≈ 749 KiB of the configured 2 MiB FLASH
+budget (36.6%, memory.x `FLASH LENGTH = 2048K`). Static RAM consumption
+is data 56 B + BSS 105,904 B = 105,960 B ≈ 103.5 KiB of 512 KiB (20%),
+which already includes the statically reserved 32 KiB allocator pool
+(`HEAP_MEM`, inside BSS at 0x20000040 — not additional). Linker
+boundaries: `__sdata=0x20000000`, `__ebss=0x200199f0`,
+`__sheap=__euninit=_stack_end=0x20019df0`, `_stack_start=0x20080000`.
+The linker reserves [_stack_end, _stack_start) = 418,320 B (408.5 KiB)
+as the stack region — the remaining address space below the stack top;
+the runtime stack peak must fit within it and is unmeasured. The only
+heap is the static 32 KiB pool (no additional heap address space);
+runtime peak heap and stack utilization remain unmeasured and require
+physical hardware. cyw43 driver defmt logging confirmed absent from
 the built binary (feature-gated off; remaining strings are
 credential-free panic messages and file paths).
 
