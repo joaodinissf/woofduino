@@ -5,18 +5,42 @@ Raspberry Pi Pico 2 W - WiFi Connected Telegram Notifier
 This script:
 1. Connects to WiFi (bounded deadline, explicit retries)
 2. Obtains IP via DHCP
-3. Syncs the RTC via NTP so TLS certificate dates can be verified
-   (fails safely — refuses to send — when no trustworthy clock exists)
-4. Sends a Telegram message via HTTPS with full certificate verification
+3. Syncs the RTC via NTP — a successful NTP sync is REQUIRED before
+   sending (certificate date checks need a trustworthy clock; an RTC
+   year alone cannot establish one)
+4. Sends a Telegram message via HTTPS with full certificate verification,
+   using nonblocking stream I/O with bounded waits (the Pico mbedTLS
+   stream has no settimeout())
 5. Uses LED blinking patterns to indicate status
+
+Module names are imported with fallbacks so this runs on both legacy
+(u-prefixed) and current MicroPython firmware.
 """
 
 import network
 import time
-import ujson
-import usocket
-import ussl
-from machine import Pin, RTC
+
+try:
+    import socket as usocket
+except ImportError:
+    import usocket
+try:
+    import ssl as ussl
+except ImportError:
+    import ussl
+try:
+    import json as ujson
+except ImportError:
+    import ujson
+try:
+    import select as uselect
+except ImportError:
+    import uselect
+try:
+    import errno
+except ImportError:
+    import uerrno as errno
+from machine import Pin
 
 # Import configuration. main.py imports ALL settings from config.py — when
 # copying the template, keep every line (timing constants are evaluated when
@@ -36,10 +60,9 @@ led = Pin("LED", Pin.OUT)
 MAX_RESPONSE_BYTES = 4096
 MAX_HEADER_BYTES = 2048
 
-# C2 round 2: an RTC year at or above this is treated as a plausible
-# (previously synchronized) clock on a warm boot. The MicroPython epoch
-# default (2021) and unset RTCs fall below it.
-MIN_PLAUSIBLE_RTC_YEAR = 2024
+# R6: wait granularity for nonblocking I/O retries (ms). Each retry is
+# bounded by the remaining deadline budget.
+IO_QUANTUM_MS = 10
 
 
 class HttpError(Exception):
@@ -97,8 +120,12 @@ def connect_wifi(ssid, password, max_retries=MAX_WIFI_RETRIES):
 
     M5 round 2: WLAN construction and activation are inside the try so a
     setup exception cannot escape connect_wifi(); cleanup only runs when a
-    WLAN object exists; and every re-connect is preceded by the configured
-    retry interval so connect() calls are never back-to-back.
+    WLAN object exists.
+
+    M5 round 3: the sleep is bounded by the remaining budget, and link
+    status AND the deadline are rechecked after sleeping, before any
+    reconnect — so a link that came up during the sleep never triggers an
+    unnecessary reconnect, and no attempt is issued after expiry.
 
     Returns:
         True if connected successfully, False otherwise
@@ -120,12 +147,25 @@ def connect_wifi(ssid, password, max_retries=MAX_WIFI_RETRIES):
                 print(f"IP Address: {wlan.ifconfig()[0]}")
                 return True
 
+            remaining_ms = time.ticks_diff(deadline, time.ticks_ms())
+            if remaining_ms <= 0:
+                break
+
+            # M5 round 3: never sleep past the deadline.
+            delay_s = WIFI_RETRY_DELAY
+            if remaining_ms < delay_s * 1000:
+                delay_s = remaining_ms / 1000
+            time.sleep(delay_s)
+
+            # M5 round 3: recheck link state and deadline after sleeping,
+            # before issuing another connect().
+            if wlan.isconnected():
+                print("WiFi connected successfully!")
+                print(f"IP Address: {wlan.ifconfig()[0]}")
+                return True
             if time.ticks_diff(deadline, time.ticks_ms()) <= 0:
                 break
 
-            # Always wait the configured interval before re-issuing
-            # connect() (M5 round 2: no back-to-back connect calls).
-            time.sleep(WIFI_RETRY_DELAY)
             if retries < max_retries:
                 retries += 1
                 print(f"Connection attempt {retries}/{max_retries}...")
@@ -154,8 +194,13 @@ def _tls_wrap(sock, host):
     """Wrap a socket in TLS with full certificate verification (C2).
 
     Requires ca.der (root CA, DER format) on the device filesystem and a
-    correct RTC (ntptime) for certificate date validation. Tries the modern
-    SSLContext API first, then the legacy functional API.
+    trustworthy RTC (NTP) for certificate date validation.
+
+    R6: the handshake is DEFERRED (do_handshake_on_connect=False) so it is
+    driven by our bounded nonblocking I/O loop instead of blocking inside
+    wrap_socket. Certificate verification (CERT_REQUIRED) and
+    server_hostname are preserved. Falls back to the legacy functional API
+    on older firmware.
     """
     with open("ca.der", "rb") as f:
         ca = f.read()
@@ -166,22 +211,32 @@ def _tls_wrap(sock, host):
             ctx.load_verify_locations(cadata=ca)
         except TypeError:
             ctx.load_verify_locations(ca)
-        return ctx.wrap_socket(sock, server_hostname=host)
+        return ctx.wrap_socket(
+            sock, server_hostname=host, do_handshake_on_connect=False
+        )
     except (AttributeError, TypeError):
-        # Legacy ussl API (older MicroPython builds)
+        # Legacy functional API (older MicroPython builds)
         return ussl.wrap_socket(
-            sock, server_hostname=host, cert_reqs=ussl.CERT_REQUIRED, ca_certs=ca
+            sock,
+            server_hostname=host,
+            cert_reqs=ussl.CERT_REQUIRED,
+            cadata=ca,
+            do_handshake=False,
         )
 
 
 # ---------------------------------------------------------------------------
-# Bounded HTTP/1.1 response reader (R5) with one monotonic deadline (H2 r2).
+# Bounded nonblocking I/O (R6) with one monotonic deadline (H2).
+# The Pico mbedTLS stream exposes setblocking() but NOT settimeout(), so all
+# waits are enforced by these helpers instead of socket timeouts.
 # ---------------------------------------------------------------------------
 
-def _remaining_s(deadline):
-    """Seconds remaining until the deadline (never negative)."""
-    ms = time.ticks_diff(deadline, time.ticks_ms())
-    return ms / 1000 if ms > 0 else 0
+def _errno_of(e):
+    """errno of an OSError across MicroPython ports (.errno or args[0])."""
+    en = getattr(e, "errno", None)
+    if en is None and e.args:
+        en = e.args[0]
+    return en
 
 
 def _check_deadline(deadline):
@@ -189,27 +244,115 @@ def _check_deadline(deadline):
         raise HttpError("overall request deadline exceeded")
 
 
+def _sleep_bounded(deadline, ms):
+    """Sleep at most `ms`, never past the deadline (H2 round 3)."""
+    remaining = time.ticks_diff(deadline, time.ticks_ms())
+    if remaining <= 0:
+        raise HttpError("overall request deadline exceeded")
+    time.sleep_ms(ms if ms < remaining else remaining)
+
+
+def _tls_read(s, deadline, n):
+    """Bounded read from the nonblocking TLS stream (R6).
+
+    Retries while the stream reports no data yet (EAGAIN or None — e.g.
+    handshake still in progress), sleeping a bounded quantum between
+    attempts. Returns the bytes read; b"" means clean EOF. Raises HttpError
+    when the deadline expires. Partial reads are returned as-is; callers
+    accumulate.
+    """
+    while True:
+        _check_deadline(deadline)
+        try:
+            chunk = s.read(n)
+        except OSError as e:
+            if _errno_of(e) == errno.EAGAIN:
+                chunk = None
+            else:
+                raise
+        if chunk is None:
+            _sleep_bounded(deadline, IO_QUANTUM_MS)
+            continue
+        return chunk
+
+
+def _tls_write_all(s, deadline, data):
+    """Bounded write of the complete buffer (R6: partial I/O handling).
+
+    Retries on EAGAIN/None with a bounded quantum; loops until every byte
+    is written or the deadline expires.
+    """
+    sent = 0
+    total = len(data)
+    while sent < total:
+        _check_deadline(deadline)
+        try:
+            n = s.write(data[sent:])
+        except OSError as e:
+            if _errno_of(e) == errno.EAGAIN:
+                n = None
+            else:
+                raise
+        if n is None:
+            _sleep_bounded(deadline, IO_QUANTUM_MS)
+            continue
+        sent += n
+
+
+def _wait_connect(sock, deadline):
+    """Bounded wait for a nonblocking connect() to complete (R6/H2).
+
+    Polls the raw socket for writability with the remaining budget; a poll
+    that returns no events has consumed the rest of the deadline.
+    """
+    poll = uselect.poll()
+    poll.register(sock, uselect.POLLOUT)
+    err_mask = getattr(uselect, "POLLERR", 0) | getattr(uselect, "POLLHUP", 0)
+    while True:
+        _check_deadline(deadline)
+        remaining = time.ticks_diff(deadline, time.ticks_ms())
+        events = poll.poll(remaining)
+        if events:
+            if events[0][1] & err_mask:
+                raise HttpError("connect failed")
+            return
+        raise HttpError("connect deadline exceeded")
+
+
+# ---------------------------------------------------------------------------
+# Bounded HTTP/1.1 response reader (R5) on top of the nonblocking I/O above.
+# ---------------------------------------------------------------------------
+
 def _read_more(s, deadline, buf, limit):
-    """Append one bounded read to buf. Enforces the byte cap BEFORE
-    accepting the read and again after appending (R5), and bounds the
-    operation by the remaining deadline (H2 round 2). Returns False on
-    clean EOF, True otherwise. Raises HttpError on cap/deadline violations.
+    """Append one bounded read to buf (R5 round 3).
+
+    Reads never exceed the remaining capacity. At the cap, a one-byte probe
+    within the deadline distinguishes clean EOF (accepted — a body of
+    exactly `limit` bytes is valid) from additional data (rejected).
+    Returns False on clean EOF, True otherwise. Raises HttpError on cap
+    overflow or deadline expiry.
     """
     _check_deadline(deadline)
-    if len(buf) >= limit:
-        raise HttpError("response exceeds byte cap")
-    s.settimeout(_remaining_s(deadline))
-    chunk = s.read(256)
+    remaining = limit - len(buf)
+    if remaining <= 0:
+        probe = _tls_read(s, deadline, 1)
+        if probe:
+            raise HttpError("response exceeds byte cap")
+        return False
+    chunk = _tls_read(s, deadline, remaining if remaining < 256 else 256)
     if not chunk:
         return False
     buf += chunk
-    if len(buf) > limit:
-        raise HttpError("response exceeds byte cap")
     return True
 
 
 def _read_headers(s, deadline):
-    """Read response headers. Returns (status, headers_dict, rest_bytes)."""
+    """Read response headers. Returns (status, headers_dict, rest_bytes).
+
+    R5 round 3: conflicting Content-Length fields are rejected before
+    storing (RFC 9112 §6.3 — ambiguous framing must never be accepted), as
+    is a message carrying both Transfer-Encoding and Content-Length.
+    """
     buf = bytearray()
     while True:
         data = bytes(buf)
@@ -231,7 +374,17 @@ def _read_headers(s, deadline):
     headers = {}
     for line in lines[1:]:
         k, _, v = line.partition(":")
-        headers[k.strip().lower()] = v.strip()
+        key = k.strip().lower()
+        val = v.strip()
+        if key == "content-length":
+            if key in headers and headers[key] != val:
+                raise HttpError("conflicting content-length headers")
+            if key not in headers:
+                headers[key] = val
+        else:
+            headers[key] = val
+    if "transfer-encoding" in headers and "content-length" in headers:
+        raise HttpError("both transfer-encoding and content-length present")
     return status, headers, rest
 
 
@@ -242,9 +395,8 @@ def _read_exact(s, deadline, n, initial):
     response is NEVER success (R5: delivery stays uncertain)."""
     buf = bytearray(initial)
     while len(buf) < n:
-        _check_deadline(deadline)
-        s.settimeout(_remaining_s(deadline))
-        chunk = s.read(min(256, n - len(buf)))
+        remaining = n - len(buf)
+        chunk = _tls_read(s, deadline, remaining if remaining < 256 else 256)
         if not chunk:
             raise HttpError("premature EOF: response body incomplete")
         buf += chunk
@@ -285,9 +437,8 @@ def _read_chunked(s, deadline, initial):
             raise HttpError("response body exceeds byte cap")
         # Read exactly size bytes plus the CRLF terminator (never over-read).
         while len(buf) < size + 2:
-            _check_deadline(deadline)
-            s.settimeout(_remaining_s(deadline))
-            chunk = s.read(min(256, size + 2 - len(buf)))
+            remaining = size + 2 - len(buf)
+            chunk = _tls_read(s, deadline, remaining if remaining < 256 else 256)
             if not chunk:
                 raise HttpError("premature EOF in chunk data")
             buf += chunk
@@ -300,8 +451,9 @@ def _read_chunked(s, deadline, initial):
 def _read_response(s, deadline):
     """Bounded HTTP/1.1 response reader (R5). Returns (status, body_bytes).
     Handles Content-Length, chunked and close-delimited framing; rejects
-    premature EOF; enforces the byte cap before accepting each read.
-    Raises HttpError on any framing error, cap overflow or deadline expiry.
+    premature EOF and conflicting lengths; enforces the byte cap with an
+    EOF probe at the limit. Raises HttpError on any framing error, cap
+    overflow or deadline expiry.
     """
     status, headers, rest = _read_headers(s, deadline)
     te = headers.get("transfer-encoding", "").lower()
@@ -317,7 +469,8 @@ def _read_response(s, deadline):
             raise HttpError("response body exceeds byte cap")
         body = _read_exact(s, deadline, n, rest)
     else:
-        # No framing information: read until close, bounded (R5).
+        # No framing information: read until close, bounded (R5). A body of
+        # exactly MAX_RESPONSE_BYTES followed by clean EOF is accepted.
         buf = bytearray(rest)
         while _read_more(s, deadline, buf, MAX_RESPONSE_BYTES):
             pass
@@ -327,35 +480,47 @@ def _read_response(s, deadline):
 
 def https_post_json(host, path, payload):
     """
-    Minimal HTTPS POST with full certificate verification (C2), ONE monotonic
-    deadline across DNS/connect/handshake/write/reads (H2 round 2), UTF-8
-    byte-accurate request framing (R4) and a bounded HTTP/1.1 response reader
-    (R5). Returns (status_code, parsed_json_or_None).
-    Raises HttpError/OSError on transport, TLS, framing or timeout errors.
+    Minimal HTTPS POST with full certificate verification (C2), nonblocking
+    bounded stream I/O (R6), UTF-8 byte-accurate request framing (R4) and a
+    bounded HTTP/1.1 response reader (R5). Returns (status_code,
+    parsed_json_or_None). Raises HttpError/OSError on transport, TLS,
+    framing or timeout errors. Never retries the POST.
+
+    Deadline scoping (H2 round 3): the HTTPS_TIMEOUT_S budget starts when
+    this function is entered. DNS is a SEPARATE phase: lwIP getaddrinfo()
+    blocks until the lookup completes and cannot be interrupted, so it is
+    bounded only by lwIP's internal resolver timeouts; the deadline is
+    checked immediately after DNS returns, and every wait after that
+    (connect, handshake, write, reads) is bounded by the remaining budget.
+    A response is never accepted after the deadline (post-read check).
     """
     deadline = time.ticks_add(time.ticks_ms(), HTTPS_TIMEOUT_S * 1000)
 
     # R4: serialize once, count UTF-8 BYTES, and send exactly those bytes.
     body = ujson.dumps(payload).encode("utf-8")
 
-    # R2: resolve the hostname to a numeric address before connecting —
-    # lwIP's connect() only accepts numeric addresses and raises ValueError
-    # on a hostname. DNS itself is not interruptible, so the deadline is
-    # checked immediately after it returns and bounds everything after.
+    # --- Phase 1: DNS (separate, documented phase — see docstring) ---
     _check_deadline(deadline)
-    addr = usocket.getaddrinfo(host, 443)[0][-1]
+    addr = usocket.getaddrinfo(host, 443)[0][-1]  # R2: resolve before connect
     _check_deadline(deadline)
 
+    # --- Phase 2: connect + TLS + HTTP, all bounded by the deadline ---
     sock = usocket.socket()
     try:
-        sock.settimeout(_remaining_s(deadline))
-        sock.connect(addr)
-        _check_deadline(deadline)
-        # Bound the TLS handshake by the remaining time as well.
-        sock.settimeout(_remaining_s(deadline))
-        s = _tls_wrap(sock, host)
+        # R6: nonblocking raw socket — the mbedTLS stream inherits this
+        # mode through its I/O callbacks, which is what makes our bounded
+        # retry loops enforceable.
+        sock.setblocking(False)
         try:
-            _check_deadline(deadline)
+            sock.connect(addr)
+        except OSError as e:
+            if _errno_of(e) != errno.EINPROGRESS:
+                raise
+        _wait_connect(sock, deadline)
+
+        s = _tls_wrap(sock, host)  # R6: deferred handshake
+        s.setblocking(False)
+        try:
             head = (
                 f"POST {path} HTTP/1.1\r\n"
                 f"Host: {host}\r\n"
@@ -363,9 +528,12 @@ def https_post_json(host, path, payload):
                 f"Content-Length: {len(body)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("utf-8")
-            s.settimeout(_remaining_s(deadline))
-            s.write(head + body)
+            # The first write drives the deferred TLS handshake; both are
+            # bounded by the deadline via _tls_write_all.
+            _tls_write_all(s, deadline, head + body)
             status, resp_body = _read_response(s, deadline)
+            # H2 round 3: never accept a response that arrived late.
+            _check_deadline(deadline)
             parsed = None
             try:
                 parsed = ujson.loads(resp_body)
@@ -436,10 +604,10 @@ def main():
         print("Stage 3: Wi-Fi connected, IP acquired")
         blink_n_times(3, DELAY_SHORT, DELAY_LONG)
 
-        # C2 round 2: certificate date validation needs a TRUSTWORTHY clock.
-        # Fail safely — refuse to send — when neither NTP nor a plausible
-        # RTC time is available; sending with an unset clock would make the
-        # certificate date checks meaningless.
+        # C2 round 3: certificate date validation needs a clock that was
+        # actually SYNCHRONIZED — an RTC year alone cannot establish that
+        # (a wrong-but-plausible year would pass a heuristic check). Require
+        # a successful NTP sync and fail safely — refuse to send — otherwise.
         clock_ok = False
         try:
             import ntptime
@@ -448,12 +616,6 @@ def main():
             print("RTC synchronized via NTP")
         except Exception as e:
             print(f"NTP sync failed ({type(e).__name__})")
-        if not clock_ok:
-            try:
-                # Warm boot: the RTC may still hold a plausible time.
-                clock_ok = RTC().datetime()[0] >= MIN_PLAUSIBLE_RTC_YEAR
-            except Exception:
-                clock_ok = False
         if not clock_ok:
             print("No trustworthy clock - refusing to send (TLS date checks would be unverifiable)")
             error = True
