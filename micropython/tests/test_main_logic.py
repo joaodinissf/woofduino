@@ -723,6 +723,90 @@ def test_a5_header_line_and_content_length_strictness():
 
 
 # ---------------------------------------------------------------------------
+# A5 round 6: repeated TE fields, status-line validation, UTF-8 validation
+# ---------------------------------------------------------------------------
+
+def test_a5_r6_duplicate_te_rejected():
+    def with_te_lines(*te_lines):
+        head = b"HTTP/1.1 200 OK\r\n"
+        for line in te_lines:
+            head += b"Transfer-Encoding: " + line + b"\r\n"
+        return head + b"\r\nb\r\n" + OK_BODY + b"\r\n0\r\n\r\n"
+    # Identical duplicate fields (previously consolidated and accepted).
+    reset(reads=[with_te_lines(b"chunked", b"chunked")])
+    check("A5-r6 identical duplicate TE rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Mixed-case field names are the same field.
+    reset(reads=[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                 b"transfer-encoding: chunked\r\n\r\n"
+                 b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n"])
+    check("A5-r6 mixed-case duplicate TE rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Single-line duplicate form (combines as a list; chunked twice).
+    reset(reads=[with_te_lines(b"chunked, chunked")])
+    check("A5-r6 single-line duplicate TE rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Positive controls: a single TE field still works, and identical
+    # duplicate Content-Length fields remain permitted (RFC 9112 §6.3).
+    reset(reads=[with_te_lines(b"chunked")])
+    check("A5-r6 single TE field still accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 11\r\n\r\n" + OK_BODY])
+    check("A5-r6 identical duplicate CL still accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_a5_r6_status_line_validation():
+    def with_status_line(line):
+        return line + b"\r\nContent-Length: 11\r\n\r\n" + OK_BODY
+    reset(reads=[with_status_line(b"NOTHTTP 200 OK")])
+    check("A5-r6 non-HTTP version rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_status_line(b"HTTP/2.0 200 OK")])
+    check("A5-r6 unsupported version rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_status_line(b"HTTP/1.1 +200 OK")])
+    check("A5-r6 signed status code rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_status_line(b"HTTP/1.1 0200 OK")])
+    check("A5-r6 four-digit status code rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_status_line(b"HTTP/1.1 99 OK")])
+    check("A5-r6 two-digit status code rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    reset(reads=[with_status_line(b"HTTP/1.1 600 OK")])
+    check("A5-r6 out-of-range status code rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Positive controls.
+    reset(reads=[with_status_line(b"HTTP/1.0 200 OK")])
+    check("A5-r6 HTTP/1.0 accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+    reset(reads=[with_status_line(b"HTTP/1.1 200")])
+    check("A5-r6 status line without reason phrase accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_a5_r6_utf8_validation():
+    # Raw invalid UTF-8 byte inside a string value, ok:true present.
+    reset(reads=[_resp_with_body(b'{"ok":true,"result":{"text":"abc\xff"}}')])
+    check("A5-r6 invalid UTF-8 in string value rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Invalid UTF-8 inside a key.
+    reset(reads=[_resp_with_body(b'{"ok":true,"\xffkey":1}')])
+    check("A5-r6 invalid UTF-8 in key rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Truncated multibyte sequence.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"\xe2\x82"}')])
+    check("A5-r6 truncated multibyte sequence rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+    # Positive controls: valid 2-, 3- and 4-byte UTF-8 sequences.
+    body = '{"ok":true,"result":{"text":"héllo € 🐾"}}'.encode("utf-8")
+    reset(reads=[_resp_with_body(body)])
+    check("A5-r6 valid multibyte UTF-8 accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+# ---------------------------------------------------------------------------
 # H2 round 3: enforceable deadline with elapsed-time assertions
 # ---------------------------------------------------------------------------
 
@@ -1146,6 +1230,9 @@ if __name__ == "__main__":
     test_a5_chunk_size_strictness()
     test_a5_transfer_encoding_token_matching()
     test_a5_header_line_and_content_length_strictness()
+    test_a5_r6_duplicate_te_rejected()
+    test_a5_r6_status_line_validation()
+    test_a5_r6_utf8_validation()
     test_h2_late_final_read_rejected()
     test_h2_slow_dns_documented_phase()
     test_h2_stalled_peer()
