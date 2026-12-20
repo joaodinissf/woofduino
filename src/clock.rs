@@ -30,7 +30,7 @@ use core::cell::RefCell;
 use critical_section::Mutex;
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_net::{IpAddress, Stack};
+use embassy_net::{IpAddress, IpEndpoint, Stack};
 use embassy_time::{Duration, Instant, with_timeout};
 use embedded_tls::TlsClock;
 
@@ -61,6 +61,9 @@ pub enum ClockError {
     Socket,
     Timeout,
     InvalidResponse,
+    /// The UDP reply did not come from the exact server endpoint we
+    /// queried (review finding A1).
+    WrongEndpoint,
 }
 
 /// True once an SNTP sync has succeeded this boot.
@@ -134,9 +137,16 @@ async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), Clo
             .await
             .map_err(|_| ClockError::Socket)?;
         let mut buf = [0u8; 64];
-        let (n, _meta) = core::future::poll_fn(|cx| socket.poll_recv_from(&mut buf, cx))
+        let (n, meta) = core::future::poll_fn(|cx| socket.poll_recv_from(&mut buf, cx))
             .await
             .map_err(|_| ClockError::Socket)?;
+        // A1: accept the sample only if it arrives from the exact endpoint
+        // we queried. The socket is bound to an ephemeral port, so without
+        // this check any host able to send a UDP datagram to that port
+        // could supply the time sample.
+        if meta.endpoint != IpEndpoint::new(addr, NTP_PORT) {
+            return Err(ClockError::WrongEndpoint);
+        }
         let sample =
             ntp::parse_response(&buf[..n], &nonce).map_err(|_| ClockError::InvalidResponse)?;
         // Publish both fields coherently in a single critical section.
