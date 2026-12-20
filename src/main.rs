@@ -36,6 +36,15 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
+// Link the embassy-crypto software drivers. This crate only registers
+// unitrait driver implementations (Sha256, HmacSha256, Aes128Gcm, P-256
+// ECDH) as exported linker symbols and is referenced by no other crate in
+// the graph, so without an explicit `use` Rust would not link it and the
+// TLS handshake would fail at link time with undefined driver symbols.
+// Required per the pinned embassy-crypto-rustcrypto README and the
+// embedded-tls examples (all of which do `use embassy_crypto_rustcrypto as _;`).
+use embassy_crypto_rustcrypto as _;
+
 // H2: bounded waits so a missing AP / DHCP server / hung peer always ends in
 // the error state instead of hanging forever.
 const WIFI_JOIN_TIMEOUT_S: u64 = 20;
