@@ -11,7 +11,10 @@ pub struct Buf<const N: usize> {
 
 impl<const N: usize> Buf<N> {
     pub const fn new() -> Self {
-        Self { data: [0; N], len: 0 }
+        Self {
+            data: [0; N],
+            len: 0,
+        }
     }
 
     pub fn push_str(&mut self, s: &str) -> Result<(), ()> {
@@ -46,7 +49,14 @@ pub fn json_escape_into<const N: usize>(out: &mut Buf<N>, s: &str) -> Result<(),
             '\t' => out.push_str("\\t")?,
             c if (c as u32) < 0x20 => {
                 let v = c as u32;
-                let seq = [b'\\', b'u', b'0', b'0', HEX[(v >> 4) as usize & 0xf], HEX[v as usize & 0xf]];
+                let seq = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(v >> 4) as usize & 0xf],
+                    HEX[v as usize & 0xf],
+                ];
                 out.push_str(core::str::from_utf8(&seq).map_err(|_| ())?)?;
             }
             c => {
@@ -72,89 +82,263 @@ pub fn json_escaped_len(s: &str) -> usize {
         .sum()
 }
 
-/// Check the top-level `"ok"` field of a Telegram Bot API JSON response.
-/// Returns true only for a top-level boolean `"ok": true` (whitespace
-/// tolerant). Nested `"ok"` fields, `"ok": false`, non-boolean values,
-/// malformed JSON and lookalikes like `"ok":truex` all return false.
-/// HTTP status must be checked separately by the caller.
-pub fn telegram_ok(body: &str) -> bool {
-    let b = body.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0i32;
-    let mut found = false;
-    let mut root_closed = false;
-    while i < b.len() {
-        // After the root value closes, only whitespace may follow.
-        if root_closed && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-            return false;
-        }
-        match b[i] {
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-                if depth == 0 {
-                    root_closed = true;
-                }
-                i += 1;
-            }
-            b'"' => {
-                // Parse the whole string token (escape-aware).
-                let start = i + 1;
-                let mut j = start;
-                let mut esc = false;
-                while j < b.len() {
-                    if esc {
-                        esc = false;
-                    } else if b[j] == b'\\' {
-                        esc = true;
-                    } else if b[j] == b'"' {
-                        break;
-                    }
-                    j += 1;
-                }
-                if j >= b.len() {
-                    return false; // unterminated string
-                }
-                let tok = &body[start..j];
-                let mut k = j + 1;
-                while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\r' | b'\n') {
-                    k += 1;
-                }
-                if depth == 1 && tok == "ok" && k < b.len() && b[k] == b':' {
-                    k += 1;
-                    while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\r' | b'\n') {
-                        k += 1;
-                    }
-                    let rest = &body[k..];
-                    if rest.starts_with("true") {
-                        let end = k + 4;
-                        // Boundary check: reject "truex", "true1", ...
-                        if end < b.len()
-                            && !matches!(b[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-                        {
-                            return false;
-                        }
-                        // Keep scanning: the root value must still close
-                        // cleanly (malformed/truncated JSON is rejected).
-                        found = true;
-                        i = end;
-                        continue;
-                    }
-                    // Top-level "ok" that is false or non-boolean decides the result.
-                    return false;
-                }
-                i = j + 1;
-            }
-            _ => i += 1,
+// ---------------------------------------------------------------------------
+// Bounded JSON parser (M4 round 2): validates the ENTIRE input — matching
+// delimiters, separators, complete values, valid string escapes and number
+// grammar — instead of tracking depth alone. The previous scanner accepted
+// malformed inputs such as `{"ok":true,}`, `{"ok":true]` and
+// `{"ok":true,"result":}`.
+// ---------------------------------------------------------------------------
+
+/// Nesting depth cap so hostile input cannot exhaust the stack.
+const MAX_DEPTH: usize = 32;
+
+#[derive(PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0, depth: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.i += 1;
         }
     }
-    found && root_closed && depth == 0
+
+    fn expect(&mut self, c: u8) -> Option<()> {
+        if self.peek() == Some(c) {
+            self.i += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn literal(&mut self, s: &str) -> Option<()> {
+        if self.b[self.i..].starts_with(s.as_bytes()) {
+            self.i += s.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<()> {
+        self.expect(b'"')?;
+        while let Some(c) = self.peek() {
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    return Some(());
+                }
+                b'\\' => {
+                    self.i += 1;
+                    let e = self.peek()?;
+                    self.i += 1;
+                    match e {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            for _ in 0..4 {
+                                match self.peek()? {
+                                    h if h.is_ascii_hexdigit() => self.i += 1,
+                                    _ => return None,
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                // Raw control characters are invalid inside JSON strings.
+                0x00..=0x1f => return None,
+                _ => self.i += 1,
+            }
+        }
+        None // unterminated string
+    }
+
+    fn parse_number(&mut self) -> Option<()> {
+        // -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek()? {
+            b'0' => self.i += 1,
+            b'1'..=b'9' => {
+                self.i += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.i += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn parse_value(&mut self) -> Option<JsonValue> {
+        self.ws();
+        match self.peek()? {
+            b'{' => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return None;
+                }
+                let mut unused = None;
+                let r = self.parse_object(&mut unused, false);
+                self.depth -= 1;
+                r.map(|_| JsonValue::Object)
+            }
+            b'[' => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return None;
+                }
+                let r = self.parse_array();
+                self.depth -= 1;
+                r.map(|_| JsonValue::Array)
+            }
+            b'"' => {
+                self.parse_string()?;
+                Some(JsonValue::String)
+            }
+            b't' => {
+                self.literal("true")?;
+                Some(JsonValue::Bool(true))
+            }
+            b'f' => {
+                self.literal("false")?;
+                Some(JsonValue::Bool(false))
+            }
+            b'n' => {
+                self.literal("null")?;
+                Some(JsonValue::Null)
+            }
+            b'-' | b'0'..=b'9' => {
+                self.parse_number()?;
+                Some(JsonValue::Number)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse `{ ... }`. When `is_root`, record the last top-level "ok" value's
+    /// boolean-ness in `root_ok` (duplicate keys: last wins, like serde_json).
+    fn parse_object(&mut self, root_ok: &mut Option<bool>, is_root: bool) -> Option<()> {
+        self.expect(b'{')?;
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Some(());
+        }
+        loop {
+            self.ws();
+            let key_start = self.i;
+            self.parse_string()?;
+            let key = &self.b[key_start..self.i]; // includes the quotes
+            self.ws();
+            self.expect(b':')?;
+            let value = self.parse_value()?;
+            if is_root && key == b"\"ok\"" {
+                *root_ok = Some(matches!(value, JsonValue::Bool(true)));
+            }
+            self.ws();
+            match self.peek()? {
+                b',' => self.i += 1,
+                b'}' => {
+                    self.i += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Option<()> {
+        self.expect(b'[')?;
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Some(());
+        }
+        loop {
+            self.parse_value()?;
+            self.ws();
+            match self.peek()? {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Check the top-level `"ok"` field of a Telegram Bot API JSON response.
+/// Returns true only when the ENTIRE input is valid JSON, the root value is
+/// an object, and its top-level `"ok"` is the boolean `true`. Nested `"ok"`
+/// fields, `"ok": false`, non-boolean values, malformed JSON (trailing
+/// commas, mismatched delimiters, missing values, bad escapes), depth bombs
+/// and trailing garbage all return false. HTTP status must be checked
+/// separately by the caller.
+pub fn telegram_ok(body: &str) -> bool {
+    let mut p = JsonParser::new(body.as_bytes());
+    p.ws();
+    // The root value must be an object.
+    if p.peek() != Some(b'{') {
+        return false;
+    }
+    p.depth = 1;
+    let mut root_ok: Option<bool> = None;
+    if p.parse_object(&mut root_ok, true).is_none() {
+        return false;
+    }
+    p.ws();
+    // Only whitespace may follow the root value.
+    if p.i != p.b.len() {
+        return false;
+    }
+    matches!(root_ok, Some(true))
 }
 
 #[cfg(test)]
@@ -187,7 +371,16 @@ mod tests {
         assert!(telegram_ok("{\"ok\":true}"));
         assert!(telegram_ok("{\"ok\": true}"));
         assert!(telegram_ok("{ \"ok\" : true , \"result\": {} }"));
-        assert!(telegram_ok("{\"result\":{\"text\":\"say \\\"ok\\\":true\"},\"ok\":true}"));
+        assert!(telegram_ok(
+            "{\"result\":{\"text\":\"say \\\"ok\\\":true\"},\"ok\":true}"
+        ));
+        // Leading/trailing whitespace is fine.
+        assert!(telegram_ok("  { \"ok\" : true }  "));
+        // Mixed nesting, numbers, null, unicode escapes.
+        assert!(telegram_ok("{\"a\":[1,2,{\"b\":null}],\"ok\":true}"));
+        assert!(telegram_ok("{\"ok\":true,\"n\":-1.5e+10}"));
+        assert!(telegram_ok("{\"ok\":true,\"s\":\"\\u0041\"}"));
+        assert!(telegram_ok("{\"ok\":true,\"r\":{\"message\":{}}}"));
     }
 
     #[test]
@@ -202,5 +395,44 @@ mod tests {
         assert!(!telegram_ok("{\"ok\":true} garbage")); // trailing data
         assert!(!telegram_ok(""));
         assert!(!telegram_ok("[{\"ok\":true}]")); // ok inside array, not root object
+    }
+
+    #[test]
+    fn ok_rejects_malformed_reviewer_cases() {
+        // The five malformed inputs the round-2 review reproduced.
+        assert!(!telegram_ok("{\"ok\":true,}")); // trailing comma
+        assert!(!telegram_ok("{\"ok\":true]")); // mismatched delimiter
+        assert!(!telegram_ok("{\"ok\":true,\"result\":}")); // missing value
+        assert!(!telegram_ok("[\"ok\":true]")); // colon inside array / root not object
+        assert!(!telegram_ok("{\"ok\":true bad}")); // missing comma
+    }
+
+    #[test]
+    fn ok_rejects_structural_abuse() {
+        // Trailing commas in nested structures.
+        assert!(!telegram_ok("{\"ok\":true,\"a\":[1,]}"));
+        assert!(!telegram_ok("{\"ok\":true,\"a\":{\"b\":1,}}"));
+        // Invalid string escapes and raw control characters.
+        assert!(!telegram_ok("{\"ok\":true,\"s\":\"bad\\u12\"}"));
+        assert!(!telegram_ok("{\"ok\":true,\"s\":\"bad\\q\"}"));
+        assert!(!telegram_ok("{\"ok\":true,\"s\":\"a\nb\"}"));
+        // Invalid number grammar.
+        assert!(!telegram_ok("{\"ok\":true,\"n\":01}"));
+        assert!(!telegram_ok("{\"ok\":true,\"n\":1.}"));
+        assert!(!telegram_ok("{\"ok\":true,\"n\":-}"));
+        // Depth bomb beyond MAX_DEPTH.
+        let mut deep = String::from("{\"ok\":true,\"a\":");
+        for _ in 0..MAX_DEPTH + 2 {
+            deep.push('[');
+        }
+        for _ in 0..MAX_DEPTH + 2 {
+            deep.push(']');
+        }
+        deep.push('}');
+        assert!(!telegram_ok(&deep));
+        // Root value that is not an object.
+        assert!(!telegram_ok("true"));
+        assert!(!telegram_ok("\"ok\""));
+        assert!(!telegram_ok("{\"ok\":true}{\"ok\":true}")); // two root values
     }
 }
