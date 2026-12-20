@@ -304,13 +304,21 @@ def _wait_connect(sock, deadline):
 
     Polls the raw socket for writability with the remaining budget; a poll
     that returns no events has consumed the rest of the deadline.
+
+    H2 round 4: the remaining duration is calculated ONCE per iteration and
+    rejected when nonpositive BEFORE polling. The previous version checked
+    the deadline and then re-read the clock to compute the poll timeout,
+    leaving a race in which the computed timeout could reach zero or go
+    negative between the check and the poll() call — a negative timeout can
+    wait indefinitely on some ports.
     """
     poll = uselect.poll()
     poll.register(sock, uselect.POLLOUT)
     err_mask = getattr(uselect, "POLLERR", 0) | getattr(uselect, "POLLHUP", 0)
     while True:
-        _check_deadline(deadline)
         remaining = time.ticks_diff(deadline, time.ticks_ms())
+        if remaining <= 0:
+            raise HttpError("connect deadline exceeded")
         events = poll.poll(remaining)
         if events:
             if events[0][1] & err_mask:
