@@ -25,6 +25,7 @@ mod logging;
 mod clock;
 mod ntp;
 mod rng;
+mod rng_state;
 mod telegram_util;
 mod tls;
 mod tls_gate;
@@ -116,8 +117,10 @@ async fn main(spawner: Spawner) {
     // draws fresh hardware entropy, including handshakes following failed
     // attempts. The network stack gets one draw here.
     let trng = Trng::new(p.TRNG, Irqs, TrngConfig::default());
-    rng::init(trng);
-    let net_seed = rng::next_u64();
+    // A3: init and the seed draw are fallible; a violation here is a
+    // startup programming error and fails closed via panic.
+    rng::init(trng).expect("TRNG initialized exactly once at startup");
+    let net_seed = rng::next_u64().expect("TRNG available after init");
 
     let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
     let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
