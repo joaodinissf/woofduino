@@ -112,7 +112,11 @@ pub fn parse_response(buf: &[u8], expected_originate: &[u8; 8]) -> Result<NtpSam
         return Err(NtpError::UnsupportedVersion);
     }
     let mode = buf[0] & 0x07;
-    if mode != 4 && mode != 5 {
+    // Only mode 4 (server) is a valid reply to our mode-3 client query.
+    // Mode 5 (broadcast) is not solicited by a client query and must not
+    // be accepted: an attacker able to send a broadcast packet must not be
+    // able to set the clock (review finding A1).
+    if mode != 4 {
         return Err(NtpError::NotServerMode);
     }
     let stratum = buf[1];
@@ -316,9 +320,11 @@ mod tests {
     }
 
     #[test]
-    fn accepts_broadcast_mode_5() {
+    fn rejects_broadcast_mode_5() {
+        // Mode 5 (broadcast) is not a valid reply to a client query; a
+        // broadcast packet must never set the clock (review finding A1).
         let buf = response(0x25, 2, &NONCE, 3_976_214_400, 0); // mode 5
-        assert!(parse_response(&buf, &NONCE).is_ok());
+        assert_eq!(parse_response(&buf, &NONCE), Err(NtpError::NotServerMode));
     }
 
     #[test]
