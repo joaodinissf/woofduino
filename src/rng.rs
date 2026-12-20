@@ -13,57 +13,74 @@
 //! from cyw43-pio 0.10.0's crates.io dependency (duplicate incompatible
 //! peripheral types). See ADR-TLS-ARCHITECTURE.md section 2.
 //!
-//! # Safety
+//! # Sharing model (A3)
 //!
-//! The TRNG is stored in a static and accessed only through this driver.
-//! The firmware accesses it single-tasked: `init` runs in `main()` before
-//! any task can trigger a handshake or clock sync, no interrupt handler
-//! touches the TRNG, and the executor runs the application as one task.
-//! Concurrent access would require aliasing `&mut`, which this usage
-//! excludes.
+//! The TRNG peripheral is owned by a small explicit state machine
+//! ([`crate::rng_state::RngState`]) held inside a
+//! `critical_section::Mutex<RefCell<..>>`. Each use checks the peripheral out
+//! (`take`) under a short critical section, generates randomness *outside*
+//! the critical section, then returns it (`give_back`) under a fresh one.
+//! This replaces the previous raw-pointer `UnsafeCell` access, which could
+//! not detect use-before-init or reentrant use and could create aliasing
+//! `&mut` references.
+//!
+//! Invariant violations (use before init, double init, reentrant use) are
+//! rejected with [`RngError`] and never fall back to weaker randomness. The
+//! `embassy-crypto` driver trait has no error channel, so the driver panics
+//! on a violation: reaching that path is a firmware programming error, and
+//! failing closed is preferable to emitting predictable key material.
 
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
+use core::cell::RefCell;
 
+use critical_section::Mutex;
 use embassy_rp::peripherals::TRNG;
 use embassy_rp::trng::Trng;
 
-struct SharedTrng(UnsafeCell<MaybeUninit<Trng<'static, TRNG>>>);
+pub use crate::rng_state::RngError;
+use crate::rng_state::RngState;
 
-// SAFETY: see the module-level safety argument — single-tasked access only.
-unsafe impl Sync for SharedTrng {}
+/// Ownership state of the shared TRNG. `Uninitialized` until [`init`] runs.
+static TRNG_STATE: Mutex<RefCell<RngState<Trng<'static, TRNG>>>> =
+    Mutex::new(RefCell::new(RngState::new()));
 
-static SHARED_TRNG: SharedTrng = SharedTrng(UnsafeCell::new(MaybeUninit::uninit()));
-
-/// Store the TRNG for the driver. Call exactly once at startup, before any
-/// TLS or clock-sync activity.
-pub fn init(trng: Trng<'static, TRNG>) {
-    // SAFETY: single-tasked init before any concurrent access exists.
-    unsafe { (*SHARED_TRNG.0.get()).write(trng) };
+/// Install the TRNG. Call exactly once at startup, before any TLS or
+/// clock-sync activity. A second call is rejected with
+/// [`RngError::AlreadyInitialized`].
+pub fn init(trng: Trng<'static, TRNG>) -> Result<(), RngError> {
+    critical_section::with(|cs| TRNG_STATE.borrow_ref_mut(cs).init(trng))
 }
 
-/// Fill `buf` with hardware random bytes. Also used for the network stack
-/// seed in `main()`.
-pub fn fill_bytes(buf: &mut [u8]) {
-    // SAFETY: single-tasked access, initialized in main() before any caller
-    // can run (see module docs).
-    let cell: *mut MaybeUninit<Trng<'static, TRNG>> = SHARED_TRNG.0.get();
-    let trng: &mut Trng<'static, TRNG> = unsafe { &mut *(*cell).as_mut_ptr() };
+/// Fill `buf` with hardware random bytes.
+///
+/// The peripheral is checked out and returned under short critical sections;
+/// the (blocking) generation itself runs outside any critical section so no
+/// interrupt latency is added. Errors are returned to the caller; no
+/// fallback randomness is ever substituted.
+pub fn fill_bytes(buf: &mut [u8]) -> Result<(), RngError> {
+    let mut trng = critical_section::with(|cs| TRNG_STATE.borrow_ref_mut(cs).take())?;
     trng.blocking_fill_bytes(buf);
+    critical_section::with(|cs| TRNG_STATE.borrow_ref_mut(cs).give_back(trng))
 }
 
 /// Draw a `u64` from the hardware TRNG (network stack seed).
-pub fn next_u64() -> u64 {
+pub fn next_u64() -> Result<u64, RngError> {
     let mut bytes = [0u8; 8];
-    fill_bytes(&mut bytes);
-    u64::from_be_bytes(bytes)
+    fill_bytes(&mut bytes)?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 struct Driver;
 
 impl embassy_crypto::driver::Rng for Driver {
     fn fill_bytes(buf: &mut [u8]) {
-        fill_bytes(buf);
+        // The driver trait has no error channel. A violation here means the
+        // firmware used the TRNG before init or reentrantly — a programming
+        // error. Panic (fail closed) rather than emit fallback randomness.
+        // Panic messages use core formatting, which panic-probe prints via
+        // Display2Format in defmt builds and ignores otherwise.
+        if let Err(e) = fill_bytes(buf) {
+            panic!("TRNG invariant violated: {:?}", e);
+        }
     }
 }
 
