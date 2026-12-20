@@ -534,11 +534,14 @@ def _read_more(s, deadline, buf, limit):
 def _read_headers(s, deadline):
     """Read response headers. Returns (status, headers_dict, rest_bytes).
 
-    R5 round 3 + A5: conflicting Content-Length/Transfer-Encoding fields
-    are rejected before storing (RFC 9112 §6.3 — ambiguous framing must
-    never be accepted), as is a message carrying both Transfer-Encoding
-    and Content-Length, a header line without a colon, or an empty
-    field name.
+    R5 round 3 + A5 (rounds 5-6): conflicting Content-Length fields are
+    rejected before storing (identical duplicates consolidated per RFC 9112
+    §6.3), ANY repeated Transfer-Encoding field is rejected (RFC 9110 §5.2
+    list combination; RFC 9112 §6.1 forbids chunked twice), a message
+    carrying both Transfer-Encoding and Content-Length is rejected, a
+    header line without a colon or with an empty field name is rejected,
+    and the status line must carry a supported HTTP version (1.0/1.1) and
+    a three-digit status code in 100..599.
     """
     buf = bytearray()
     while True:
@@ -551,12 +554,19 @@ def _read_headers(s, deadline):
         if not _read_more(s, deadline, buf, MAX_HEADER_BYTES):
             raise HttpError("connection closed before headers complete")
     lines = head.decode().split("\r\n")
-    parts = lines[0].split(" ", 2)
+    # A5 round 6: validate the HTTP version and the three-digit status
+    # code. The previous parser converted the second token with int(),
+    # accepting "NOTHTTP 200 OK", "HTTP/1.1 +200 OK" and "HTTP/1.1 0200 OK".
+    parts = lines[0].split(" ")
     if len(parts) < 2:
         raise HttpError("malformed status line")
-    try:
-        status = int(parts[1])
-    except ValueError:
+    if parts[0] != "HTTP/1.1" and parts[0] != "HTTP/1.0":
+        raise HttpError("unsupported HTTP version")
+    code = parts[1]
+    if len(code) != 3 or not code.isdigit():
+        raise HttpError("malformed status code")
+    status = int(code)
+    if status < 100 or status > 599:
         raise HttpError("malformed status code")
     headers = {}
     for line in lines[1:]:
@@ -569,14 +579,23 @@ def _read_headers(s, deadline):
         val = v.strip()
         if not key:
             raise HttpError("malformed header line")
-        if key == "content-length" or key == "transfer-encoding":
-            # A5: conflicting duplicates of the framing headers are
-            # rejected (identical duplicates are consolidated, RFC 9112
-            # §6.3) — ambiguous framing must never be accepted.
+        if key == "content-length":
+            # Conflicting duplicates are rejected; identical duplicates are
+            # consolidated (RFC 9112 §6.3 explicitly permits this for
+            # Content-Length only).
             if key in headers and headers[key] != val:
-                raise HttpError("conflicting " + key + " headers")
+                raise HttpError("conflicting content-length headers")
             if key not in headers:
                 headers[key] = val
+        elif key == "transfer-encoding":
+            # A5 round 6 (consistent with Rust A2): ANY second
+            # Transfer-Encoding field is rejected — repeated field lines
+            # combine as a list (RFC 9110 §5.2) and chunked may not be
+            # applied twice (RFC 9112 §6.1), even when identical. The key
+            # is lowercased above, so mixed-case names are caught too.
+            if key in headers:
+                raise HttpError("repeated transfer-encoding header")
+            headers[key] = val
         else:
             headers[key] = val
     if "transfer-encoding" in headers and "content-length" in headers:
@@ -949,6 +968,15 @@ class _StrictJson:
 def _strict_ok(body):
     """Strict Telegram reply classification (A5). Returns True (ok:true),
     False (ok:false) or None (malformed/ambiguous)."""
+    # A5 round 6 / RFC 8259 §8.1: the WHOLE body must be valid UTF-8.
+    # The byte-level parser below advances over high bytes inside strings
+    # without checking sequence structure, so validate up front.
+    # bytes.decode("utf-8") raises UnicodeError on invalid input — supported
+    # on the Pico rp2 port (strict error handling is the default).
+    try:
+        body.decode("utf-8")
+    except UnicodeError:
+        return None
     p = _StrictJson(body)
     p.ws()
     if p.peek() != 0x7B:  # root must be an object
