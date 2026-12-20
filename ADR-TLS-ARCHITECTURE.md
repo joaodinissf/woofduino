@@ -424,3 +424,60 @@ and 16 unique crypto driver symbols. Neither has defmt or RTT logger
 symbols. The default dependency graph and build directory contain no
 defmt, thiserror or Dalek packages or artifacts. Compilation with
 `--features defmt` after the feature split remains pending.
+
+## 12. Send-path sequencing (A2/A4/A6, commit 98d6905)
+
+The order of operations for one Telegram send now lives in
+`src/send_flow.rs`, which is deliberately free of embassy, reqwless and
+embedded-tls types and of logging macros, so the host test suite includes
+this exact file via `#[path]` and drives it with a recording mock
+transport. `src/tls.rs` is the production `SendIo` adapter and owns the
+TCP socket and TLS connection across the flow's steps.
+
+Sequence: clock gate (`tls_gate`) -> DNS/TCP connect -> authenticated
+TLS handshake -> absolute-deadline check -> request build -> ONE POST ->
+bounded response read -> status/reply classification -> absolute-deadline
+check -> success. The POST is written at most once and never retried;
+delivery after the write is UNCERTAIN on several error paths.
+
+Key decisions:
+
+- **TcpSocket instead of TcpClient.** embassy-net 0.9's
+  `TcpClient::connect` ties the returned connection's lifetime to the
+  client borrow through a GAT, which cannot be stored in a struct field
+  across trait methods. `TcpSocket` borrows only its buffers, so every
+  lifetime in the adapter is the adapter's own parameter. TCP buffer
+  sizes are unchanged (1024 RX / 1024 TX, previously a
+  `TcpClientState<1, 1024, 1024>` pool).
+- **Absolute deadlines (A6).** `run_send_flow` computes one absolute
+  deadline and checks it immediately before the first write and before
+  returning success, bounding the synchronous overruns that
+  embassy-time's poll-future-first order permits (certificate
+  verification, TRNG draws). Production additionally wraps the flow in
+  `with_timeout(HTTPS_TIMEOUT_S)` so every await stays bounded. The DNS
+  phase remains a separate lwIP-bounded phase checked on return;
+  cooperative-wait limitations are unchanged.
+- **Framing (A2).** `inspect_headers()` (telegram_util.rs) inspects the
+  RAW response headers via reqwless's public `Response::headers()`
+  before the body is consumed: conflicting Content-Length, TE+CL, and
+  any Transfer-Encoding other than a sole `chunked` token are rejected
+  (reqwless 0.14 keeps only the last CL and prefers FixedLength).
+  `read_body_bounded()` (send_flow.rs) replaces `read_to_end`: read
+  errors are never treated as EOF, completion requires the framing's own
+  terminal signal (public `remaining` / `is_done()`), and the cap probe
+  accepts an exactly-full valid body (the 4096-byte chunked case
+  `read_to_end` misreports as BufferTooSmall) while failing closed on
+  probe errors. Fixed-length buffers are sliced to the content length so
+  `FixedLengthBodyReader::remaining` cannot underflow.
+- **Dependencies.** `embedded-io-async 0.7` added as a direct dependency
+  (already in the graph via reqwless/embassy-net/embedded-tls; Cargo.lock
+  diff is one line — the root dependency list).
+
+Verification status: all new tests WRITTEN BUT NOT EXECUTED (build hold
+in effect at the time of writing). Evidence is source inspection against
+the pinned dependency sources plus the host test suite
+`host-tests/tls-cert-tests/tests/send_flow_integration.rs` (sequencing,
+framing outcomes, real-verifier handshakes, RSA-4096 four-entry chain,
+CERT_SIZE 2048/2049 boundary fixtures). First authorized compilation may
+surface errors to fix; R1/C2/M2 runtime and hardware validation remain
+open.
