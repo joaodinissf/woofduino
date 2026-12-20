@@ -84,7 +84,8 @@ jobs:
 
       - name: Check the default firmware dependency graph
         run: |
-          cargo fetch --locked --target "$ARM_TARGET"
+          # Include host dependencies needed by the frozen cross-target graph.
+          cargo fetch --locked
           cargo tree --frozen --target "$ARM_TARGET" --edges normal,build \
             --prefix none --format '{p}' > "$RUNNER_TEMP/firmware-tree.txt"
           awk '
