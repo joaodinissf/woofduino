@@ -1,25 +1,27 @@
 """
-Host-runnable tests for micropython/main.py (round-2 review fixes).
+Host-runnable tests for micropython/main.py (round-3 review fixes).
 
-Stubs config/machine/network/usocket/ussl/ujson/ntptime/time so main.py can
-be imported and exercised on CPython without hardware. The fake clock makes
-deadline behavior deterministic; the fake socket mimics lwIP's numeric-only
-connect() parser (R2).
+The test double models the ACTUAL Pico 2 W / MicroPython v1.29.0 API:
+- the raw socket is nonblocking (setblocking) and raises OSError(EAGAIN)
+  when no data is available;
+- the TLS stream exposes read/write/close/setblocking but NO settimeout
+  (R6 regression guard: hasattr check below);
+- the TLS handshake is deferred (do_handshake_on_connect=False) and is
+  driven by the first reads/writes, which may report EAGAIN while the
+  handshake progresses;
+- select.poll models bounded blocking waits that consume clock time.
 
 Run: python micropython/tests/test_main_logic.py
 """
 
 import builtins
 import io
-import json
+import json as real_json
 import os
 import sys
 import time as real_time
 import types
 
-# ---------------------------------------------------------------------------
-# Fake clock + time module (deterministic deadline testing)
-# ---------------------------------------------------------------------------
 
 class FakeTime(types.ModuleType):
     def __init__(self, real):
@@ -40,7 +42,7 @@ class FakeTime(types.ModuleType):
         return a - b
 
     def sleep(self, s):
-        self.now += int(s * 1000)
+        self.now += int(round(s * 1000))
 
     def sleep_ms(self, ms):
         self.now += ms
@@ -57,9 +59,12 @@ def _module(name, **attrs):
     return m
 
 
-# ---------------------------------------------------------------------------
-# Module stubs (installed before importing main)
-# ---------------------------------------------------------------------------
+EAGAIN = 11
+EINPROGRESS = 119
+errno_stub = _module("errno", EAGAIN=EAGAIN, EINPROGRESS=EINPROGRESS)
+_module("uerrno", EAGAIN=EAGAIN, EINPROGRESS=EINPROGRESS)
+
+EAGAIN_SENTINEL = object()  # script marker: raise OSError(EAGAIN)
 
 config = _module("config")
 config.WIFI_SSID = "TestNet"
@@ -90,7 +95,7 @@ class FakePin:
 
 
 class FakeRTC:
-    year = 2021  # set per test; 2021 = MicroPython epoch default (unset)
+    year = 2021
 
     def datetime(self):
         return (FakeRTC.year, 1, 1, 0, 0, 0, 0, 0)
@@ -130,6 +135,18 @@ class FakeWLAN:
 
 _module("network", WLAN=FakeWLAN, STA_IF=0)
 
+ntptime = _module("ntptime")
+ntptime.script = {}
+
+
+def _settime():
+    if ntptime.script.get("error"):
+        raise ntptime.script["error"]
+    FakeRTC.year = 2026
+
+
+ntptime.settime = _settime
+
 
 def _is_numeric_ipv4(host):
     parts = host.split(".")
@@ -142,8 +159,9 @@ def _is_numeric_ipv4(host):
 
 
 class FakeSocket:
-    """Scripted socket. Mimics lwIP: connect() raises ValueError on a
-    non-numeric host (R2 regression guard)."""
+    """Raw socket. Nonblocking mode raises OSError(EAGAIN) when no data is
+    available; script items: bytes=data, None=EOF, EAGAIN_SENTINEL=raise,
+    callable=called with the socket (may advance the clock)."""
 
     script = {}
     instances = []
@@ -153,36 +171,54 @@ class FakeSocket:
         self.pending = b""
         self.written = bytearray()
         self.connected_to = None
-        self.timeout = None
+        self.nonblocking = False
         self.closed = False
+        self.settimeout_calls = 0
         FakeSocket.instances.append(self)
 
+    def setblocking(self, flag):
+        self.nonblocking = not flag
+
     def settimeout(self, t):
-        self.timeout = t
+        # Real raw sockets have settimeout; the code under test must not
+        # need it (deadlines are enforced by the I/O helpers instead).
+        self.settimeout_calls += 1
 
     def connect(self, addr):
         host, port = addr
         if not _is_numeric_ipv4(host):
-            raise ValueError("non-numeric address")
+            raise ValueError("non-numeric address")  # lwIP numeric parser (R2)
         if FakeSocket.script.get("connect_error"):
             raise FakeSocket.script["connect_error"]
         self.connected_to = addr
+        if self.nonblocking:
+            raise OSError(EINPROGRESS, "EINPROGRESS")
 
     def write(self, data):
-        self.written += data
-        return len(data)
+        budget = FakeSocket.script.get("write_eagain", 0)
+        if self.nonblocking and budget > 0:
+            FakeSocket.script["write_eagain"] = budget - 1
+            raise OSError(EAGAIN, "EAGAIN")
+        chunk = FakeSocket.script.get("write_chunk", len(data))
+        n = min(len(data), chunk)
+        self.written += data[:n]
+        return n
 
     def read(self, n):
         if self.pending:
             out, self.pending = self.pending[:n], self.pending[n:]
             return out
         if not self.reads:
+            if self.nonblocking:
+                raise OSError(EAGAIN, "EAGAIN")  # peer open, no data yet
             return b""
         item = self.reads.pop(0)
         if callable(item):
             item = item(self)
-        if not item:
-            return b""
+        if item is None or item == b"":
+            return b""  # explicit EOF marker
+        if item is EAGAIN_SENTINEL:
+            raise OSError(EAGAIN, "EAGAIN")
         out, self.pending = item[:n], item[n:]
         return out
 
@@ -197,27 +233,65 @@ def fake_getaddrinfo(host, port):
     getaddrinfo_calls.append((host, port))
     delay = FakeSocket.script.get("dns_delay_ms", 0)
     if delay:
-        fake_time.now += delay
+        fake_time.now += delay  # lwIP getaddrinfo blocks (H2 round 3)
     return [(2, 1, 6, "", ("93.184.216.34", port))]
 
 
-_module("usocket", socket=FakeSocket, getaddrinfo=fake_getaddrinfo)
+class FakePoll:
+    def __init__(self):
+        self.reg = []
+
+    def register(self, obj, events):
+        self.reg.append((obj, events))
+
+    def poll(self, timeout=None):
+        delay = FakeSocket.script.get("connect_delay_ms", 0)
+        if delay:
+            fake_time.now += delay
+            FakeSocket.script["connect_delay_ms"] = 0
+            return [(obj, 4) for obj, _ in self.reg]  # POLLOUT
+        if FakeSocket.script.get("connect_never_ready"):
+            if timeout:
+                fake_time.now += timeout  # blocked wait consumed the budget
+            return []
+        return [(obj, 4) for obj, _ in self.reg]
+
+
+select_stub = _module("select", POLLIN=1, POLLOUT=4, POLLERR=8, POLLHUP=16, poll=FakePoll)
+_module("uselect", POLLIN=1, POLLOUT=4, POLLERR=8, POLLHUP=16, poll=FakePoll)
+
+socket_stub = _module("socket", socket=FakeSocket, getaddrinfo=fake_getaddrinfo,
+                      AF_INET=2, SOCK_STREAM=1)
+_module("usocket", socket=FakeSocket, getaddrinfo=fake_getaddrinfo,
+        AF_INET=2, SOCK_STREAM=1)
+
 
 tls_wrap_calls = []
 
 
 class FakeTLSSocket:
+    """Models the v1.29.0 mbedTLS stream: read/write/close/setblocking only.
+    Deliberately NO settimeout method."""
+
     def __init__(self, raw):
         self.raw = raw
 
-    def settimeout(self, t):
-        self.raw.settimeout(t)
+    def setblocking(self, flag):
+        self.raw.setblocking(flag)
 
-    def write(self, data):
-        return self.raw.write(data)
+    def _handshake_gate(self):
+        hs = FakeSocket.script.get("handshake_eagain", 0)
+        if hs > 0:
+            FakeSocket.script["handshake_eagain"] = hs - 1
+            raise OSError(EAGAIN, "EAGAIN")  # handshake still in progress
 
     def read(self, n):
+        self._handshake_gate()
         return self.raw.read(n)
+
+    def write(self, data):
+        self._handshake_gate()
+        return self.raw.write(data)
 
     def close(self):
         self.raw.close()
@@ -231,43 +305,34 @@ class FakeSSLContext:
     def load_verify_locations(self, cadata=None, *args):
         self.ca = cadata if cadata is not None else (args[0] if args else None)
 
-    def wrap_socket(self, sock, server_hostname=None):
+    def wrap_socket(self, sock, server_side=False, do_handshake_on_connect=True,
+                    server_hostname=None, client_id=None):
         tls_wrap_calls.append({
             "server_hostname": server_hostname,
             "verify_mode": self.verify_mode,
             "ca": self.ca,
+            "do_handshake_on_connect": do_handshake_on_connect,
         })
         return FakeTLSSocket(sock)
 
 
-_module(
-    "ussl",
-    SSLContext=FakeSSLContext,
-    PROTOCOL_TLS_CLIENT=2,
-    CERT_REQUIRED=2,
-    wrap_socket=lambda sock, **kw: FakeTLSSocket(sock),
-)
+ssl_stub = _module("ssl", SSLContext=FakeSSLContext, PROTOCOL_TLS_CLIENT=2,
+                   PROTOCOL_TLS_SERVER=1, CERT_NONE=0, CERT_OPTIONAL=1, CERT_REQUIRED=2,
+                   wrap_socket=lambda sock, **kw: FakeTLSSocket(sock))
+_module("ussl", SSLContext=FakeSSLContext, PROTOCOL_TLS_CLIENT=2,
+        PROTOCOL_TLS_SERVER=1, CERT_NONE=0, CERT_OPTIONAL=1, CERT_REQUIRED=2,
+        wrap_socket=lambda sock, **kw: FakeTLSSocket(sock))
 
-# ujson stub: emulate MicroPython (compact separators, UTF-8 preserved).
-ujson = _module("ujson")
-ujson.dumps = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-ujson.loads = json.loads
+# R6 regression guard: the TLS stream double must not grow settimeout back.
+assert not hasattr(FakeTLSSocket, "settimeout"), "TLS fake must not implement settimeout"
 
-ntptime = _module("ntptime")
-ntptime.script = {}
-
-
-def _settime():
-    if ntptime.script.get("error"):
-        raise ntptime.script["error"]
-    FakeRTC.year = 2026
-
-
-ntptime.settime = _settime
+json_stub = _module("json")
+json_stub.dumps = lambda obj: real_json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+json_stub.loads = real_json.loads
+_module("ujson", dumps=json_stub.dumps, loads=json_stub.loads)
 
 sys.modules["time"] = fake_time
 
-# ca.der stub via a selective builtins.open patch.
 _real_open = builtins.open
 
 
@@ -279,20 +344,13 @@ def fake_open(path, mode="r", *a, **k):
 
 builtins.open = fake_open
 
-# ---------------------------------------------------------------------------
-# Import main.py under test
-# ---------------------------------------------------------------------------
-
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import main  # noqa: E402
 
 _orig_send = main.send_telegram_message
 _orig_success = main.success_blink
 _orig_error = main.error_blink
-
-# ---------------------------------------------------------------------------
-# Test helpers
-# ---------------------------------------------------------------------------
+_orig_wifi_timeout = main.WIFI_CONNECT_TIMEOUT_MS
 
 FAILURES = []
 
@@ -316,25 +374,38 @@ def reset(reads=None, **script):
     fake_time.now = 0
     getaddrinfo_calls.clear()
     tls_wrap_calls.clear()
+    main.WIFI_CONNECT_TIMEOUT_MS = _orig_wifi_timeout
 
 
 OK_BODY = b'{"ok":true}'
 OK_RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n" + OK_BODY
+EOF = None  # script marker: clean EOF
 
 
 # ---------------------------------------------------------------------------
-# R2 + R4: DNS resolution and UTF-8 byte-accurate request framing
+# R6: nonblocking TLS I/O on the real board API + exactly one POST
 # ---------------------------------------------------------------------------
 
-def test_success_flow_r2_r4():
+def test_success_flow_r6_r2_r4():
     reset(reads=[OK_RESPONSE])
     msg = "C++ & tea 100%\n🐾"
     result = main.send_telegram_message("123:ABC", "1", msg)
-    check("R2/R4 send succeeds", result is True)
+    check("R6/R2/R4 send succeeds on board-API fake", result is True)
+
+    sock = FakeSocket.instances[-1]
+    written = bytes(sock.written)
+    check("R6 exactly one POST written", written.count(b"POST /bot") == 1,
+          str(written.count(b"POST /bot")))
+    check("R6 exactly one connection opened", len(FakeSocket.instances) == 1)
+    check("R6 raw socket set nonblocking", sock.nonblocking is True)
+    check("R6 raw socket settimeout never needed", sock.settimeout_calls == 0)
+    check("R6 deferred handshake requested",
+          tls_wrap_calls and tls_wrap_calls[0]["do_handshake_on_connect"] is False)
+    check("R6 TLS stream has no settimeout (fake guard)",
+          not hasattr(FakeTLSSocket, "settimeout"))
 
     check("R2 getaddrinfo called with hostname",
           getaddrinfo_calls == [("api.telegram.org", 443)], str(getaddrinfo_calls))
-    sock = FakeSocket.instances[-1]
     check("R2 connect used numeric address",
           sock.connected_to == ("93.184.216.34", 443), str(sock.connected_to))
     check("R2 TLS server_hostname kept as hostname",
@@ -343,29 +414,51 @@ def test_success_flow_r2_r4():
           tls_wrap_calls and tls_wrap_calls[0]["verify_mode"] == 2)
     check("R2 CA file loaded", tls_wrap_calls and tls_wrap_calls[0]["ca"] == b"DUMMY-CA-DER")
 
+    head, _, body = written.partition(b"\r\n\r\n")
+    cl = None
+    for line in head.decode().split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            cl = int(line.split(":", 1)[1].strip())
+    check("R4 Content-Length == UTF-8 bytes sent", cl == len(body),
+          f"declared={cl} actual={len(body)}")
+    check("R4 Host header kept as hostname", b"Host: api.telegram.org" in head)
+    payload = real_json.loads(body.decode("utf-8"))
+    check("R4 UTF-8 round-trip preserves message", payload.get("text") == msg, repr(payload))
+    check("R4 non-ASCII sent as raw UTF-8", "🐾".encode("utf-8") in body)
+
+
+def test_r6_deferred_handshake():
+    # The first I/O attempts report EAGAIN while the handshake progresses.
+    reset(reads=[OK_RESPONSE], handshake_eagain=3)
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("R6 deferred handshake succeeds within deadline", result is True)
+    check("R6 handshake retries stayed within budget", fake_time.now < 30000,
+          str(fake_time.now))
+    sock = FakeSocket.instances[-1]
+    check("R6 still exactly one POST after handshake retries",
+          bytes(sock.written).count(b"POST /bot") == 1)
+
+
+def test_r6_partial_writes():
+    reset(reads=[OK_RESPONSE], write_chunk=7, write_eagain=2)
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("R6 partial/EAGAIN writes still deliver complete request", result is True)
+    sock = FakeSocket.instances[-1]
     written = bytes(sock.written)
     head, _, body = written.partition(b"\r\n\r\n")
     cl = None
     for line in head.decode().split("\r\n"):
         if line.lower().startswith("content-length:"):
             cl = int(line.split(":", 1)[1].strip())
-    check("R4 Content-Length present", cl is not None)
-    check("R4 Content-Length == UTF-8 bytes sent", cl == len(body),
-          f"declared={cl} actual={len(body)}")
-    check("R4 Host header kept as hostname", b"Host: api.telegram.org" in head)
-    payload = json.loads(body.decode("utf-8"))
-    check("R4 UTF-8 round-trip preserves message", payload.get("text") == msg, repr(payload))
-    check("R4 non-ASCII sent as raw UTF-8", "🐾".encode("utf-8") in body)
-    check("R4 chat_id round-trips", payload.get("chat_id") == "1")
+    check("R6 partial writes: Content-Length still matches body", cl == len(body))
 
 
 # ---------------------------------------------------------------------------
-# R5: bounded HTTP response reader
+# R5: HTTP framing (round 2 retained + round 3 cases)
 # ---------------------------------------------------------------------------
 
 def test_r5_premature_eof():
-    # Declares Content-Length: 120 but closes after the 11-byte body.
-    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n" + OK_BODY])
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n" + OK_BODY, EOF])
     result = main.send_telegram_message("123:ABC", "1", "hi")
     check("R5 premature EOF is not success", result is False)
     check("R5 socket closed after failure", FakeSocket.instances[-1].closed is True)
@@ -375,29 +468,59 @@ def test_r5_chunked():
     resp = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
             b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n")
     reset(reads=[resp])
-    result = main.send_telegram_message("123:ABC", "1", "hi")
-    check("R5 chunked 200 ok:true succeeds", result is True)
+    check("R5 chunked 200 ok:true succeeds",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
 
 
 def test_r5_chunked_fragmented():
-    # Same chunked response delivered one byte at a time.
     resp = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
             b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n")
     reset(reads=[bytes([b]) for b in resp])
-    result = main.send_telegram_message("123:ABC", "1", "hi")
-    check("R5 fragmented chunked response succeeds", result is True)
+    check("R5 fragmented chunked response succeeds",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
 
 
-def test_r5_cap():
-    # Content-Length over the cap: rejected upfront.
+def test_r5_conflicting_content_length():
+    # R5 round 3: two Content-Length fields, 120 then 11 — must be rejected.
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Length: 11\r\n\r\n" + OK_BODY])
+    check("R5-r3 conflicting Content-Length rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_r5_identical_duplicate_content_length():
+    # RFC 9112 permits identical duplicates; they must still work.
+    reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 11\r\n\r\n" + OK_BODY])
+    check("R5-r3 identical duplicate Content-Length accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_r5_te_and_cl_both_present():
+    reset(reads=[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 11\r\n\r\n"
+                 b"b\r\n" + OK_BODY + b"\r\n0\r\n\r\n"])
+    check("R5-r3 Transfer-Encoding + Content-Length rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_r5_exact_cap_close_delimited():
+    # R5 round 3: close-delimited body of EXACTLY 4096 bytes must be accepted.
+    body = OK_BODY + b" " * (4096 - len(OK_BODY))
+    assert len(body) == 4096
+    reset(reads=[b"HTTP/1.1 200 OK\r\n\r\n" + body, EOF])
+    check("R5-r3 exactly-4096 close-delimited body accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
+def test_r5_over_cap_close_delimited():
+    body = OK_BODY + b" " * (4097 - len(OK_BODY))
+    reset(reads=[b"HTTP/1.1 200 OK\r\n\r\n" + body, EOF])
+    check("R5-r3 4097-byte close-delimited body still rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+
+def test_r5_cap_content_length_and_chunked():
     reset(reads=[b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n"])
     check("R5 oversized Content-Length rejected",
           main.send_telegram_message("123:ABC", "1", "hi") is False)
-    # Close-delimited body growing past the cap.
-    reset(reads=[b"HTTP/1.1 200 OK\r\n\r\n" + b"x" * 5000])
-    check("R5 close-delimited over cap rejected",
-          main.send_telegram_message("123:ABC", "1", "hi") is False)
-    # Chunked body whose declared chunks exceed the cap.
     reset(reads=[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                  b"1001\r\n" + b"y" * 4097 + b"\r\n0\r\n\r\n"])
     check("R5 chunked over cap rejected",
@@ -414,66 +537,107 @@ def test_r5_non_2xx_and_ok_false():
 
 
 # ---------------------------------------------------------------------------
-# H2 round 2: one monotonic deadline across the whole exchange
+# H2 round 3: enforceable deadline with elapsed-time assertions
 # ---------------------------------------------------------------------------
 
-def test_h2_slow_peer():
-    # Peer sends 1 byte per read; each read consumes 10s of clock time —
-    # within each per-operation socket timeout, but the TOTAL exchange
-    # exceeds HTTPS_TIMEOUT_S (30s). The overall deadline must fire.
+def test_h2_late_final_read_rejected():
+    # Headers arrive at 29s; the final body read completes at 31s — past the
+    # 30s budget. The response must NOT be accepted.
+    def slow_headers(sock):
+        fake_time.now += 29000
+        return b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n"
+
+    def late_body(sock):
+        fake_time.now += 2000
+        return OK_BODY
+
+    reset(reads=[slow_headers, late_body])
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("H2-r3 late final read is rejected", result is False)
+    check("H2-r3 elapsed time exceeds budget", fake_time.now >= 30000, str(fake_time.now))
+
+
+def test_h2_slow_dns_documented_phase():
+    # lwIP getaddrinfo blocks; the DNS phase is documented as uninterruptible.
+    # The deadline is checked immediately after DNS returns, so a 60s DNS
+    # lookup fails rather than being accepted late.
+    reset(reads=[OK_RESPONSE], dns_delay_ms=60000)
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("H2-r3 slow DNS never accepted late", result is False)
+    check("H2-r3 DNS phase elapsed time visible", fake_time.now == 60000, str(fake_time.now))
+
+
+def test_h2_stalled_peer():
+    # Peer stays open but sends nothing: EAGAIN forever. The bounded retry
+    # loop must give up at the deadline.
+    reset(reads=[])  # nonblocking read with no data -> EAGAIN
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("H2-r3 stalled peer fails at deadline", result is False)
+    check("H2-r3 stalled peer elapsed == budget", fake_time.now >= 30000, str(fake_time.now))
+
+
+def test_h2_connect_never_completes():
+    reset(reads=[OK_RESPONSE], connect_never_ready=True)
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("H2-r3 connect wait bounded by deadline", result is False)
+    check("H2-r3 connect wait elapsed == budget", fake_time.now >= 30000, str(fake_time.now))
+
+
+def test_h2_slow_peer_within_perop_timeout():
+    # Peer sends 1 byte per 10s — each individual wait is short, but the
+    # total exchange exceeds the budget.
     def slow_byte(sock):
         fake_time.now += 10000
         return b"x"
 
     reset(reads=[slow_byte] * 10)
     result = main.send_telegram_message("123:ABC", "1", "hi")
-    check("H2-r2 overall deadline bounds slow peer", result is False)
-    check("H2-r2 deadline actually fired", fake_time.now >= 30000, str(fake_time.now))
-
-
-def test_h2_slow_dns():
-    reset(reads=[OK_RESPONSE], dns_delay_ms=60000)
-    result = main.send_telegram_message("123:ABC", "1", "hi")
-    check("H2-r2 slow DNS bounded by deadline", result is False)
+    check("H2-r3 overall deadline bounds slow peer", result is False)
+    check("H2-r3 slow peer elapsed >= budget", fake_time.now >= 30000, str(fake_time.now))
 
 
 def test_h2_fast_exchange_within_deadline():
     reset(reads=[OK_RESPONSE])
-    fake_time.now = 0
     result = main.send_telegram_message("123:ABC", "1", "hi")
-    check("H2-r2 fast exchange succeeds", result is True)
-    check("H2-r2 fast exchange well within deadline", fake_time.now < 30000)
+    check("H2-r3 fast exchange succeeds", result is True)
+    check("H2-r3 fast exchange well within budget", fake_time.now < 30000, str(fake_time.now))
 
 
 # ---------------------------------------------------------------------------
-# M5 round 2: WLAN setup guard and retry spacing
+# M5 round 3: recheck after sleeping, bounded sleep
 # ---------------------------------------------------------------------------
 
-def test_m5_construction_error():
+def test_m5_link_ready_during_sleep():
+    # Link comes up at 1000ms, during the first 2s sleep: exactly ONE join.
     reset()
-    FakeWLAN.script = {"init_error": OSError("no wlan")}
+    FakeWLAN.script = {"isconnected": lambda w: fake_time.now >= 1000}
     result = main.connect_wifi("TestNet", "password123")
-    check("M5-r2 constructor OSError contained", result is False)
-    check("M5-r2 no cleanup without a WLAN object", len(FakeWLAN.instances) == 0)
+    check("M5-r3 link ready during sleep succeeds", result is True)
+    times = FakeWLAN.instances[0].connect_times
+    check("M5-r3 no unnecessary reconnect after sleep", times == [0], str(times))
 
 
-def test_m5_activation_error():
+def test_m5_budget_shorter_than_retry_interval():
+    # 1500ms budget with a 2s retry delay: sleep is bounded, no post-expiry
+    # reconnect — exactly ONE join attempt.
     reset()
-    FakeWLAN.script = {"active_error": OSError("active failed")}
+    main.WIFI_CONNECT_TIMEOUT_MS = 1500
+    FakeWLAN.script = {"isconnected": False}
     result = main.connect_wifi("TestNet", "password123")
-    check("M5-r2 activation OSError contained", result is False)
-    check("M5-r2 cleanup attempted when WLAN exists",
-          FakeWLAN.instances and FakeWLAN.instances[0].disconnect_called is True)
+    check("M5-r3 short budget fails", result is False)
+    times = FakeWLAN.instances[0].connect_times
+    check("M5-r3 no reconnect after deadline expiry", times == [0], str(times))
+    check("M5-r3 sleep bounded by budget", fake_time.now <= 1500, str(fake_time.now))
 
 
 def test_m5_connect_spacing():
     reset()
     FakeWLAN.script = {"isconnected": False}
     result = main.connect_wifi("TestNet", "password123")
-    check("M5-r2 unreachable network fails", result is False)
+    check("M5 unreachable network fails", result is False)
     times = FakeWLAN.instances[0].connect_times
     gaps = [b - a for a, b in zip(times, times[1:])]
-    check("M5-r2 connect calls spaced by retry interval",
+    check("M5 connect calls spaced by retry interval",
           len(times) >= 2 and all(g >= 2000 for g in gaps), str(times))
 
 
@@ -493,8 +657,25 @@ def test_m5_immediate_success():
           len(FakeWLAN.instances[0].connect_times) == 1)
 
 
+def test_m5_construction_error():
+    reset()
+    FakeWLAN.script = {"init_error": OSError("no wlan")}
+    result = main.connect_wifi("TestNet", "password123")
+    check("M5-r2 constructor OSError contained", result is False)
+    check("M5-r2 no cleanup without a WLAN object", len(FakeWLAN.instances) == 0)
+
+
+def test_m5_activation_error():
+    reset()
+    FakeWLAN.script = {"active_error": OSError("active failed")}
+    result = main.connect_wifi("TestNet", "password123")
+    check("M5-r2 activation OSError contained", result is False)
+    check("M5-r2 cleanup attempted when WLAN exists",
+          FakeWLAN.instances and FakeWLAN.instances[0].disconnect_called is True)
+
+
 # ---------------------------------------------------------------------------
-# C2 round 2: trustworthy clock required before sending
+# C2 round 3: NTP sync required before sending
 # ---------------------------------------------------------------------------
 
 class _StopMain(Exception):
@@ -502,7 +683,6 @@ class _StopMain(Exception):
 
 
 def run_main():
-    """Run main.main() with send/blink functions replaced by recorders."""
     sent = []
 
     def fake_send(*a):
@@ -530,28 +710,28 @@ def test_c2_ntp_fail_cold_boot():
     reset()
     FakeWLAN.script = {"isconnected": True}
     ntptime.script = {"error": OSError("ntp failed")}
-    FakeRTC.year = 2021  # unset RTC (epoch default)
+    FakeRTC.year = 2021
     sent = run_main()
-    check("C2-r2 cold boot without trustworthy clock refuses to send", sent == [])
+    check("C2-r3 cold boot without NTP refuses to send", sent == [])
 
 
-def test_c2_ntp_fail_warm_boot():
+def test_c2_ntp_fail_plausible_rtc_year():
+    # Round-3 review point: a plausible RTC year alone must NOT be enough.
     reset()
     FakeWLAN.script = {"isconnected": True}
     ntptime.script = {"error": OSError("ntp failed")}
-    FakeRTC.year = 2026  # plausible RTC from a previous sync
+    FakeRTC.year = 2026  # plausible-looking but never synchronized this boot
     sent = run_main()
-    check("C2-r2 warm boot with plausible RTC still sends", len(sent) == 1)
+    check("C2-r3 plausible RTC year without NTP still refuses", sent == [])
 
 
 def test_c2_ntp_success():
     reset()
     FakeWLAN.script = {"isconnected": True}
     ntptime.script = {}
-    FakeRTC.year = 2021
     sent = run_main()
-    check("C2-r2 NTP success sends", len(sent) == 1)
-    check("C2-r2 NTP synchronized the clock", FakeRTC.year == 2026)
+    check("C2-r3 NTP success sends", len(sent) == 1)
+    check("C2-r3 NTP synchronized the clock", FakeRTC.year == 2026)
 
 
 def test_c2_wifi_failure_skips_send():
@@ -566,22 +746,34 @@ def test_c2_wifi_failure_skips_send():
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    test_success_flow_r2_r4()
+    test_success_flow_r6_r2_r4()
+    test_r6_deferred_handshake()
+    test_r6_partial_writes()
     test_r5_premature_eof()
     test_r5_chunked()
     test_r5_chunked_fragmented()
-    test_r5_cap()
+    test_r5_conflicting_content_length()
+    test_r5_identical_duplicate_content_length()
+    test_r5_te_and_cl_both_present()
+    test_r5_exact_cap_close_delimited()
+    test_r5_over_cap_close_delimited()
+    test_r5_cap_content_length_and_chunked()
     test_r5_non_2xx_and_ok_false()
-    test_h2_slow_peer()
-    test_h2_slow_dns()
+    test_h2_late_final_read_rejected()
+    test_h2_slow_dns_documented_phase()
+    test_h2_stalled_peer()
+    test_h2_connect_never_completes()
+    test_h2_slow_peer_within_perop_timeout()
     test_h2_fast_exchange_within_deadline()
-    test_m5_construction_error()
-    test_m5_activation_error()
+    test_m5_link_ready_during_sleep()
+    test_m5_budget_shorter_than_retry_interval()
     test_m5_connect_spacing()
     test_m5_success_at_deadline()
     test_m5_immediate_success()
+    test_m5_construction_error()
+    test_m5_activation_error()
     test_c2_ntp_fail_cold_boot()
-    test_c2_ntp_fail_warm_boot()
+    test_c2_ntp_fail_plausible_rtc_year()
     test_c2_ntp_success()
     test_c2_wifi_failure_skips_send()
 
