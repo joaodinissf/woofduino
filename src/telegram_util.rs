@@ -103,6 +103,89 @@ enum JsonValue {
     Object,
 }
 
+/// Tracking for the root object's `"ok"` key (A5). Keys are compared
+/// after JSON string DECODING, so escaped equivalents (`"o\u006b"`)
+/// count as the same key: exactly one top-level key decoding to `ok` is
+/// required, and duplicates make the reply ambiguous (Malformed).
+struct RootOk {
+    count: usize,
+    value: Option<JsonValue>,
+}
+
+impl RootOk {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            value: None,
+        }
+    }
+}
+
+/// True when the JSON string token `raw` (including the surrounding
+/// quotes, as produced by `parse_string`) decodes to exactly `ok`.
+/// Escape sequences are decoded per RFC 8259, so `"o\u006b"` and
+/// `"\u006f\u006b"` are recognized as `ok`. Any non-ASCII scalar
+/// (including surrogate halves, which are either invalid alone or pair
+/// into a non-ASCII code point) cannot be part of `ok` and fails the
+/// comparison immediately.
+fn json_string_decodes_to_ok(raw: &[u8]) -> bool {
+    let inner = &raw[1..raw.len() - 1];
+    let target = b"ok";
+    let mut t = 0usize;
+    let mut i = 0usize;
+    while i < inner.len() {
+        let decoded: u8 = match inner[i] {
+            b'\\' => {
+                i += 1;
+                if i >= inner.len() {
+                    return false;
+                }
+                match inner[i] {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'b' => 0x08,
+                    b'f' => 0x0C,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'u' => {
+                        if i + 4 >= inner.len() {
+                            return false;
+                        }
+                        let mut v: u32 = 0;
+                        for k in 1..=4usize {
+                            let d = match inner[i + k] {
+                                h @ b'0'..=b'9' => h - b'0',
+                                h @ b'a'..=b'f' => h - b'a' + 10,
+                                h @ b'A'..=b'F' => h - b'A' + 10,
+                                _ => return false,
+                            };
+                            v = v * 16 + u32::from(d);
+                        }
+                        i += 4;
+                        if v > 0x7F {
+                            return false;
+                        }
+                        v as u8
+                    }
+                    _ => return false,
+                }
+            }
+            // Raw bytes >= 0x80 are UTF-8 lead/continuation bytes and
+            // cannot match the ASCII target.
+            0x80..=0xFF => return false,
+            b => b,
+        };
+        if t >= target.len() || decoded != target[t] {
+            return false;
+        }
+        t += 1;
+        i += 1;
+    }
+    t == target.len()
+}
+
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
@@ -222,7 +305,7 @@ impl<'a> JsonParser<'a> {
                 if self.depth > MAX_DEPTH {
                     return None;
                 }
-                let mut unused = None;
+                let mut unused = RootOk::new();
                 let r = self.parse_object(&mut unused, false);
                 self.depth -= 1;
                 r.map(|_| JsonValue::Object)
@@ -260,10 +343,11 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    /// Parse `{ ... }`. When `is_root`, record the last top-level "ok" value
-    /// in `root_ok` (duplicate keys: last wins, like serde_json); `None`
-    /// means the key was not seen.
-    fn parse_object(&mut self, root_ok: &mut Option<JsonValue>, is_root: bool) -> Option<()> {
+    /// Parse `{ ... }`. When `is_root`, count top-level keys that DECODE
+    /// to `ok` in `root` (A5): escaped equivalents such as `"o\u006b"`
+    /// are the same key, and duplicates are recorded rather than
+    /// silently overwriting each other. Nested objects never track.
+    fn parse_object(&mut self, root: &mut RootOk, is_root: bool) -> Option<()> {
         self.expect(b'{')?;
         self.ws();
         if self.peek() == Some(b'}') {
@@ -278,8 +362,9 @@ impl<'a> JsonParser<'a> {
             self.ws();
             self.expect(b':')?;
             let value = self.parse_value()?;
-            if is_root && key == b"\"ok\"" {
-                *root_ok = Some(value);
+            if is_root && json_string_decodes_to_ok(key) {
+                root.count += 1;
+                root.value = Some(value);
             }
             self.ws();
             match self.peek()? {
@@ -326,14 +411,17 @@ pub enum TelegramReply {
     /// (explicit Telegram rejection, e.g. bad chat_id).
     Rejected,
     /// Unparseable JSON, non-object root, missing/non-boolean top-level
-    /// `"ok"`, or trailing garbage — the reply cannot be trusted.
+    /// `"ok"`, DUPLICATE top-level keys decoding to `"ok"` (including
+    /// escaped equivalents such as `"o\u006b"` — A5), or trailing
+    /// garbage — the reply cannot be trusted.
     Malformed,
 }
 
 /// Parse the root object and return the top-level `"ok"` value:
-/// `None` = malformed input, `Some(None)` = no top-level `"ok"` key,
-/// `Some(Some(v))` = top-level `"ok"` has value `v`.
-fn parse_root_ok(body: &str) -> Option<Option<JsonValue>> {
+/// `None` = malformed or ambiguous input (including zero or several
+/// top-level keys decoding to `ok` — A5), `Some(v)` = exactly one
+/// top-level `"ok"` key with value `v`.
+fn parse_root_ok(body: &str) -> Option<JsonValue> {
     let mut p = JsonParser::new(body.as_bytes());
     p.ws();
     // The root value must be an object.
@@ -341,8 +429,8 @@ fn parse_root_ok(body: &str) -> Option<Option<JsonValue>> {
         return None;
     }
     p.depth = 1;
-    let mut root_ok: Option<JsonValue> = None;
-    if p.parse_object(&mut root_ok, true).is_none() {
+    let mut root = RootOk::new();
+    if p.parse_object(&mut root, true).is_none() {
         return None;
     }
     p.ws();
@@ -350,25 +438,32 @@ fn parse_root_ok(body: &str) -> Option<Option<JsonValue>> {
     if p.i != p.b.len() {
         return None;
     }
-    Some(root_ok)
+    // A5: exactly one top-level key decoding to "ok" is required.
+    // Missing (0) or duplicated (>= 2, including escaped equivalents)
+    // keys make the reply ambiguous and untrustworthy.
+    if root.count != 1 {
+        return None;
+    }
+    root.value
 }
 
-/// Classify a Telegram Bot API JSON response (M7 round 3).
+/// Classify a Telegram Bot API JSON response (M7 round 3, A5).
 pub fn telegram_reply(body: &str) -> TelegramReply {
     match parse_root_ok(body) {
-        Some(Some(JsonValue::Bool(true))) => TelegramReply::Accepted,
-        Some(Some(JsonValue::Bool(false))) => TelegramReply::Rejected,
+        Some(JsonValue::Bool(true)) => TelegramReply::Accepted,
+        Some(JsonValue::Bool(false)) => TelegramReply::Rejected,
         _ => TelegramReply::Malformed,
     }
 }
 
 /// Check the top-level `"ok"` field of a Telegram Bot API JSON response.
 /// Returns true only when the ENTIRE input is valid JSON, the root value is
-/// an object, and its top-level `"ok"` is the boolean `true`. Nested `"ok"`
-/// fields, `"ok": false`, non-boolean values, malformed JSON (trailing
-/// commas, mismatched delimiters, missing values, bad escapes), depth bombs
-/// and trailing garbage all return false. HTTP status must be checked
-/// separately by the caller. Equivalent to
+/// an object, and exactly one top-level key decoding to `"ok"` (escaped
+/// equivalents included) holds the boolean `true`. Nested `"ok"` fields,
+/// duplicate or missing top-level `"ok"` keys, `"ok": false`, non-boolean
+/// values, malformed JSON (trailing commas, mismatched delimiters, missing
+/// values, bad escapes), depth bombs and trailing garbage all return false.
+/// HTTP status must be checked separately by the caller. Equivalent to
 /// `telegram_reply(body) == TelegramReply::Accepted`.
 ///
 /// Not called by the firmware (which uses the tri-state `telegram_reply`);
@@ -579,6 +674,58 @@ mod tests {
         assert!(!telegram_ok("true"));
         assert!(!telegram_ok("\"ok\""));
         assert!(!telegram_ok("{\"ok\":true}{\"ok\":true}")); // two root values
+    }
+
+    #[test]
+    fn a5_duplicate_and_escaped_ok_keys_are_ambiguous() {
+        // A5 (review finding): the previous parser compared RAW key bytes
+        // and overwrote earlier root results (last wins), so
+        // {"ok":true,"o\u006b":false} was ACCEPTED despite the decoded
+        // key conflict. Keys are now compared after decoding and exactly
+        // one top-level "ok" key is required.
+        // The reviewer's reproduced case, both orders:
+        assert_eq!(
+            telegram_reply("{\"ok\":true,\"o\\u006b\":false}"),
+            TelegramReply::Malformed
+        );
+        assert_eq!(
+            telegram_reply("{\"o\\u006b\":false,\"ok\":true}"),
+            TelegramReply::Malformed
+        );
+        // Plain duplicate keys (same or different values) are ambiguous.
+        assert_eq!(
+            telegram_reply("{\"ok\":true,\"ok\":false}"),
+            TelegramReply::Malformed
+        );
+        assert_eq!(
+            telegram_reply("{\"ok\":true,\"ok\":true}"),
+            TelegramReply::Malformed
+        );
+        // Fully escaped equivalent of a single ok key is still just one
+        // key and decodes correctly.
+        assert_eq!(
+            telegram_reply("{\"\\u006f\\u006b\":true}"),
+            TelegramReply::Accepted
+        );
+        assert_eq!(
+            telegram_reply("{\"o\\u006b\":true}"),
+            TelegramReply::Accepted
+        );
+        // Escaped duplicate of an escaped key.
+        assert_eq!(
+            telegram_reply("{\"o\\u006b\":true,\"\\u006f\\u006b\":false}"),
+            TelegramReply::Malformed
+        );
+        // Case-sensitive: "OK" is not "ok".
+        assert_eq!(telegram_reply("{\"OK\":true}"), TelegramReply::Malformed);
+        // Nested escaped ok keys remain ignored.
+        assert_eq!(
+            telegram_reply("{\"result\":{\"o\\u006b\":false},\"ok\":true}"),
+            TelegramReply::Accepted
+        );
+        // telegram_ok agrees.
+        assert!(!telegram_ok("{\"ok\":true,\"o\\u006b\":false}"));
+        assert!(telegram_ok("{\"o\\u006b\":true}"));
     }
 
     #[test]
