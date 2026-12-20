@@ -28,12 +28,19 @@ class FakeTime(types.ModuleType):
         super().__init__("time")
         self._real = real
         self.now = 0  # milliseconds
+        # H2 round 4: when nonzero, every ticks_ms() call advances the
+        # mocked clock by this many ms AFTER returning the current value,
+        # modeling real time passing between successive clock reads.
+        self.advance_per_read = 0
 
     def __getattr__(self, name):
         return getattr(self._real, name)
 
     def ticks_ms(self):
-        return self.now
+        v = self.now
+        if self.advance_per_read:
+            self.now += self.advance_per_read
+        return v
 
     def ticks_add(self, a, b):
         return a + b
@@ -238,6 +245,10 @@ def fake_getaddrinfo(host, port):
 
 
 class FakePoll:
+    # H2 round 4: every timeout handed to poll() is recorded here so tests
+    # can assert no nonpositive value ever reaches poll().
+    poll_timeouts = []
+
     def __init__(self):
         self.reg = []
 
@@ -245,6 +256,7 @@ class FakePoll:
         self.reg.append((obj, events))
 
     def poll(self, timeout=None):
+        FakePoll.poll_timeouts.append(timeout)
         delay = FakeSocket.script.get("connect_delay_ms", 0)
         if delay:
             fake_time.now += delay
@@ -372,6 +384,8 @@ def reset(reads=None, **script):
     ntptime.script = {}
     FakeRTC.year = 2021
     fake_time.now = 0
+    fake_time.advance_per_read = 0
+    FakePoll.poll_timeouts.clear()
     getaddrinfo_calls.clear()
     tls_wrap_calls.clear()
     main.WIFI_CONNECT_TIMEOUT_MS = _orig_wifi_timeout
@@ -603,6 +617,43 @@ def test_h2_fast_exchange_within_deadline():
     check("H2-r3 fast exchange well within budget", fake_time.now < 30000, str(fake_time.now))
 
 
+def test_h2_r4_poll_timeout_never_nonpositive():
+    # Models real time passing between successive clock reads: every
+    # ticks_ms() call advances the mocked clock by 8s after returning.
+    # The round-3 _wait_connect read the clock TWICE (deadline check, then
+    # timeout computation); with this advance the second read crosses the
+    # 30s deadline and a NEGATIVE timeout reached poll() — an indefinite
+    # wait on some ports. The round-4 code computes the remaining budget
+    # once and rejects nonpositive values before polling, so this test
+    # fails on the round-3 code and passes on the fix.
+    reset(reads=[OK_RESPONSE])
+    fake_time.advance_per_read = 8000
+    try:
+        main.send_telegram_message("123:ABC", "1", "hi")
+    finally:
+        fake_time.advance_per_read = 0
+    check("H2-r4 poll() never receives a nonpositive timeout",
+          len(FakePoll.poll_timeouts) > 0
+          and all(t is not None and t > 0 for t in FakePoll.poll_timeouts),
+          str(FakePoll.poll_timeouts))
+
+
+def test_h2_r4_connect_completes_after_deadline_rejected():
+    # The connect wait is handed a positive timeout (the full remaining
+    # budget), but the mocked clock advances 35s during the poll — across
+    # the 30s deadline. The connect "completes", yet the next deadline
+    # check (first TLS write) must reject the exchange: nothing is accepted
+    # after the deadline.
+    reset(reads=[OK_RESPONSE], connect_delay_ms=35000)
+    result = main.send_telegram_message("123:ABC", "1", "hi")
+    check("H2-r4 late connect completion rejected", result is False)
+    check("H2-r4 poll timeout was positive",
+          len(FakePoll.poll_timeouts) > 0
+          and all(t is not None and t > 0 for t in FakePoll.poll_timeouts),
+          str(FakePoll.poll_timeouts))
+    check("H2-r4 clock crossed the deadline", fake_time.now >= 30000, str(fake_time.now))
+
+
 # ---------------------------------------------------------------------------
 # M5 round 3: recheck after sleeping, bounded sleep
 # ---------------------------------------------------------------------------
@@ -765,6 +816,8 @@ if __name__ == "__main__":
     test_h2_connect_never_completes()
     test_h2_slow_peer_within_perop_timeout()
     test_h2_fast_exchange_within_deadline()
+    test_h2_r4_poll_timeout_never_nonpositive()
+    test_h2_r4_connect_completes_after_deadline_rejected()
     test_m5_link_ready_during_sleep()
     test_m5_budget_shorter_than_retry_interval()
     test_m5_connect_spacing()
