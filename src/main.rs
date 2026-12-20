@@ -20,6 +20,7 @@ mod ntp;
 mod rng;
 mod telegram_util;
 mod tls;
+mod tls_gate;
 
 use cyw43::{aligned_bytes, Control};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};

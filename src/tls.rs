@@ -38,6 +38,7 @@ use crate::telegram_util::{
     BodyReadErrorKind, BodyReadFailure, Buf, Framing, TelegramReply, classify_body_read_failure,
     json_escape_into, telegram_reply,
 };
+use crate::tls_gate::{TlsPrecondition, check_tls_precondition};
 
 const TELEGRAM_HOST: &str = "api.telegram.org";
 /// H2: bound the complete HTTPS operation. A timeout after the POST was
@@ -204,8 +205,9 @@ fn map_tls_error(e: TlsError) -> TelegramError {
 /// Send the Telegram message over an authenticated TLS connection.
 ///
 /// Clock policy (C2 phase 3): refuses to connect unless the clock has been
-/// synchronized, because the upstream WebPKI verifier skips certificate
-/// date checks when `TlsClock::now()` returns `None`.
+/// synchronized, because when `TlsClock::now()` returns `None` the upstream
+/// WebPKI verifier degrades date checking (latest-notBefore substitution,
+/// which makes notBefore checks vacuous).
 ///
 /// Randomness (C1): all handshake key material is drawn from the hardware
 /// TRNG through the `embassy-crypto` RNG driver (`crate::rng`), fresh for
@@ -214,9 +216,20 @@ pub async fn send_telegram_message(
     stack: &Stack<'static>,
     ctx: &mut TelegramCtx,
 ) -> Result<(), TelegramError> {
-    if !clock::is_synchronized() {
-        warn!("refusing TLS: clock not synchronized");
-        return Err(TelegramError::NoTrustworthyClock);
+    // C2 fail-closed gate: when TlsClock::now() returns None the
+    // upstream WebPKI verifier degrades date checking (it substitutes
+    // the presented chain's latest notBefore as "now", which makes
+    // notBefore checks vacuous — see the host test suite), so the
+    // application refuses here — before any network I/O or
+    // credentials — until the clock is synchronized. The decision
+    // lives in tls_gate (pure, host-tested) so the gate itself is
+    // covered by the host suite.
+    match check_tls_precondition(clock::is_synchronized()) {
+        TlsPrecondition::Permitted => {}
+        TlsPrecondition::RefusedNoTrustworthyClock => {
+            warn!("refusing TLS: clock not synchronized");
+            return Err(TelegramError::NoTrustworthyClock);
+        }
     }
 
     let TelegramCtx {
