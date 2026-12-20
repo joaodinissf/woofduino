@@ -67,6 +67,8 @@ DEFMT_LOG = "warn,woofduino=debug"
 
 With a `runner` configured, `cargo run --release` flashes the board. The compiled firmware file is `target/thumbv8m.main-none-eabihf/release/woofduino` — **no `.elf` extension**.
 
+Note: the `DEFMT_LOG` setting above only has an effect when diagnostic logging is compiled in (see the next section) — it is inert in a default build.
+
 Alternatives that need no local file:
 - Environment variables: `CARGO_TARGET_THUMBV8M_MAIN_NONE_EABIHF_RUNNER` and `DEFMT_LOG`
 - Explicit flash command:
@@ -74,6 +76,23 @@ Alternatives that need no local file:
   ```bash
   picotool load -u -v -x -t elf target/thumbv8m.main-none-eabihf/release/woofduino
   ```
+
+### Diagnostic Logging (optional, disabled by default)
+
+Production firmware builds **without** diagnostic logging. Plain `cargo build` / `cargo build --release` produce firmware with no defmt code and no logging dependencies in the active dependency graph; log calls compile to nothing and their arguments are not even evaluated.
+
+To compile logging in, opt in explicitly with the top-level cargo feature:
+
+```bash
+cargo build --features defmt          # debug profile with logging
+cargo build --release --features defmt # release profile with logging
+```
+
+- **Cargo `defmt` feature vs `DEFMT_LOG`:** the cargo feature decides whether logging code is compiled in at all (it also enables the defmt features of the Embassy/reqwless/embedded-tls dependencies, the defmt RTT transport, and defmt's linker script). `DEFMT_LOG` (env var or `.cargo/config.local.toml`) only controls *filtering* of the compiled-in log statements — it does nothing in a default build.
+- **Panic behavior:** both configurations have exactly one panic handler (`panic-probe`). Default build: the panic message is ignored and the chip triggers a HardFault. `--features defmt` build: the panic message is printed over defmt/RTT before the HardFault.
+- **RTT / debug probes:** logging output goes over RTT, so viewing it requires a debug probe and an RTT client (e.g. `probe-rs`). Default builds emit nothing and need no probe for logging.
+- **Wi-Fi driver logging stays excluded in both configurations:** the `defmt` features of `cyw43` and `cyw43-pio` are never enabled — not even by `--features defmt` — because cyw43's debug logging can expose the WiFi passphrase and cyw43-pio traces SPI traffic (H3). Application-level diagnostics remain available; driver-level ones do not.
+- The logging abstraction lives in `src/logging.rs`; see its module documentation for the call-site contract (textual-scope macros, underscore-prefixed log-only bindings, `cfg_attr` Format derives).
 
 ### How It Works
 
