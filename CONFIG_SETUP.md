@@ -131,12 +131,13 @@ Alternatives that need no local file:
 
 ## TLS Certificate Verification
 
-Both implementations verify the Telegram API certificate against a pinned root CA instead of accepting any certificate:
+Both implementations verify the Telegram API certificate against a pinned root CA instead of accepting any certificate. The Rust TLS architecture is documented in detail in `ADR-TLS-ARCHITECTURE.md`.
 
-- **Rust:** `TlsVerify::Certificate` with the DER root CA in `certs/telegram_root_ca.der` (Go Daddy Root Certificate Authority - G2, SHA256 fingerprint `45:14:0B:32:47:EB:9C:C8:C5:B4:F0:D7:B5:30:91:F7:32:92:08:9E:6E:5A:63:E2:74:9D:D3:AC:A9:19:8E:DA`). The certificate chain and hostname (`api.telegram.org`) are verified. Limitation: the TLS provider runs without a clock (`NoClock`), so certificate **validity dates are not checked** — chain and hostname verification still apply.
-- **MicroPython:** `ussl.SSLContext(PROTOCOL_TLS_CLIENT)` with `CERT_REQUIRED` and the same CA file (`ca.der`) uploaded to the device, plus `server_hostname="api.telegram.org"`. Certificate **dates are checked**, so the RTC must be set — `main.py` synchronizes it via `ntptime` before sending (NTP requires internet access, which exists at that point).
+- **Rust:** `src/tls.rs` owns TLS connection establishment using the upstream embedded-tls WebPKI verifier (rustls-webpki) against the DER root CA in `certs/telegram_root_ca.der` (Go Daddy Root Certificate Authority - G2, SHA256 fingerprint `45:14:0B:32:47:EB:9C:C8:C5:B4:F0:D7:B5:30:91:F7:32:92:08:9E:6E:5A:63:E2:74:9D:D3:AC:A9:19:8E:DA`). Verified properties: certificate chain including intermediates, server-auth extended key usage, DNS SAN hostname matching for `api.telegram.org` (RFC 9525 — no Common Name fallback), and certificate validity dates against an SNTP-synchronized clock. Verification is fail-closed: on any TLS error the connection is aborted before any HTTP byte is written, so credentials never reach an unauthenticated peer (no plaintext fallback). All handshake randomness is drawn fresh from the RP2350 hardware TRNG for every connection. The RSA verifier requires a heap, initialized at startup from a bounded static buffer (see `src/tls.rs`).
+- **Clock (Rust):** after DHCP, the firmware synchronizes its clock via bounded SNTP (`src/clock.rs`) and maintains Unix time from the monotonic clock. **TLS is refused until the sync succeeds**, because certificate date checks need a trustworthy clock. Limitation: SNTP is unauthenticated UDP — an on-path attacker can shift time within certificate validity windows; see ADR-TLS-ARCHITECTURE.md section 5.
+- **MicroPython:** `ussl.SSLContext(PROTOCOL_TLS_CLIENT)` with `CERT_REQUIRED` and the same CA file (`ca.der`) uploaded to the device, plus `server_hostname="api.telegram.org"`. Certificate **dates are checked**, so the RTC must be set — `main.py` synchronizes it via `ntptime` before sending and refuses to send if the sync fails (NTP requires internet access, which exists at that point).
 
-If Telegram ever rotates its certificate chain to a different root CA, update `certs/telegram_root_ca.der` (Rust) and the on-device `ca.der` (MicroPython) accordingly.
+If Telegram ever rotates its certificate chain to a different root CA, update `certs/telegram_root_ca.der` (Rust) and the on-device `ca.der` (MicroPython) accordingly, and re-verify the live chain.
 
 ## Security Notes
 
@@ -168,6 +169,7 @@ Treat configured binaries, device backups and logs as sensitive: keep them out o
 - `.cargo/config.toml` - Target selection + optional local include (no secrets)
 - `.cargo/config.local.example.toml` - Template for personal Cargo settings
 - `certs/telegram_root_ca.der` - Public root CA certificate (not a secret)
+- `ADR-TLS-ARCHITECTURE.md` - TLS architecture decision record (R1/C2 remediation)
 - `cyw43-firmware/` - Public CYW43439 firmware/NVRAM blobs
 - `.gitignore` - Includes config files
 

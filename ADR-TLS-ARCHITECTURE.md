@@ -1,0 +1,225 @@
+# ADR: TLS architecture remediation (R1 + C2)
+
+Status: implemented at source level, **not yet compile- or hardware-verified**
+(builds remain paused for the Kaspersky investigation INC000018810208).
+Date: 2026-12-20. Supersedes the reqwless-integrated TLS provider.
+
+## 1. Selected architecture and rationale
+
+The firmware keeps its Embassy/cyw43 network stack unchanged and takes
+direct ownership of TLS connection establishment in `src/tls.rs`:
+
+```
+DNS (embassy-net DnsSocket) -> TCP (embassy-net TcpClient)
+  -> embedded-tls TlsConnection (upstream git rev, WebPKI verifier,
+     hardware TRNG randomness, SNTP-synchronized clock)
+  -> on handshake success ONLY: reqwless HttpConnection::Plain(tls_stream)
+  -> reqwless HTTP request/response processing (unchanged M7 classification)
+```
+
+- **reqwless 0.14.0 is retained for HTTP only** (`default-features = false`,
+  no `embedded-tls` feature). Its public `HttpConnection::send(request,
+  rx_buf)` accepts any `Read + Write` transport, so the already-authenticated
+  TLS stream is wrapped in the `Plain` variant — the variant name is a label;
+  the transport is encrypted and authenticated. reqwless's own
+  `HttpClient::connect()` is not used, so its hardcoded `NoClock`/
+  rustpki-CN-fallback provider and its `InsecureIgnoreDates` upstream
+  behavior are out of the picture entirely.
+- **No plaintext fallback exists**: the `HttpConnection` is constructed only
+  after `TlsConnection::open()` returns `Ok(())`. Every TLS error returns
+  before any HTTP byte is written, so application credentials (bot token,
+  chat id, message) are never transmitted to an unauthenticated peer.
+- **embedded-tls at pinned upstream rev `b976b3c`** provides the `webpki`
+  verifier (rustls-webpki 0.103): chain building through intermediates,
+  `KeyUsage::server_auth()`, validity dates against a caller-supplied clock,
+  and `verify_is_valid_for_subject_name` — rustls-webpki matches DNS SANs
+  per RFC 9525 and does **not** fall back to Common Name.
+- **Randomness**: all TLS key generation draws from `embassy_crypto::
+  rng_fill_bytes`, resolved at link time to a driver registered by this
+  firmware (`src/rng.rs`) that serves the RP2350 hardware TRNG. Every
+  connection — including connections after failed handshakes — gets fresh
+  hardware entropy (preserves and strengthens C1; no reused 64-bit seed).
+- **Cipher suite `Aes128GcmSha256`, key share P-256, RSA signature
+  schemes**: verified live against api.telegram.org (2026-12-20) — the
+  server accepts TLS_AES_128_GCM_SHA256 and P-256 (ECDH prime256v1), and
+  its chain is all-RSA, so CertificateVerify negotiates RSA-PSS. Minimal
+  driver set. P-256 was chosen over X25519 deliberately: the X25519 driver
+  pulls in x25519-dalek/curve25519-dalek, the crate family under the open
+  Kaspersky investigation (INC000018810208), while the P-256 driver uses
+  the pure-Rust `p256` crate.
+
+## 2. Alternatives considered
+
+| Alternative | Verdict |
+|---|---|
+| reqwless 0.14 integrated TLS + `rsa` feature | Rejected: still `NoClock` (no date checks) and the rustpki verifier falls back to Common Name; fixes R1 only partially, leaves C2 open |
+| Published embedded-tls 0.19.0 | Rejected: adds SAN handling but keeps the CN fallback; no WebPKI verifier; no clock interface |
+| Move the whole Embassy stack to git rev `443643e` (upstream TRNG driver via embassy-rp `embassy-crypto-rng`) | Rejected: cyw43-pio 0.10.0 depends on **crates.io** embassy-rp 0.10.0; a git embassy-rp would fork the HAL and duplicate peripheral ownership types. Instead the firmware registers its own `embassy_crypto::driver::Rng` implementation bridging to the existing TRNG (`blocking_fill_bytes`) — no duplicate HAL versions |
+| Full rustls on no_std | Rejected: requires alloc plus ring/aws-lc-rs (C toolchain, large flash cost) |
+| Offer X25519 / X25519MLKEM768 key share | Rejected for now: the X25519 driver pulls x25519-dalek → curve25519-dalek, the crate family under the open Kaspersky investigation (INC000018810208). P-256 (pure-Rust `p256` crate) is used instead; the server accepts it (verified live). Revisit X25519 once the investigation closes, and ML-KEM hybrids when their driver cost is acceptable |
+| Custom certificate validation | Rejected per task constraints: the maintained rustls-webpki verifier is used |
+
+## 3. Dependency versions, revisions and features
+
+Unchanged (crates.io): embassy-executor 0.10.0, embassy-time 0.5.2,
+embassy-rp 0.10.0, embassy-net 0.9.1, cyw43 0.7.0 (no `defmt`),
+cyw43-pio 0.10.0 (no `defmt`), defmt 1.2.0, static_cell 2.1.
+
+Changed:
+- `reqwless 0.14.0`: `default-features = false, features = ["defmt"]`
+  (HTTP-only; the `embedded-tls` feature and with it embedded-tls 0.18
+  leave the graph).
+- `embedded-tls` git rev `b976b3cc59d40db5e69205a442ea007335e4f48e`,
+  `default-features = false`, features `webpki`, `signature-rsa`,
+  `key-share-p256`, `defmt`. No stable release provides the WebPKI
+  verifier (crates.io max is 0.19.0, checked 2026-12-20), so the git pin
+  is required; the rev is exact, never a floating branch.
+- `embassy-crypto` git rev `443643e3291cad2b46d536b708bc2fc8fe2b17ab`
+  (unpublished on crates.io — 0.0.0 placeholder) and
+  `embassy-crypto-rustcrypto` at the same rev with features
+  `embassy-crypto-sha256`, `embassy-crypto-hmac-sha256` (HKDF),
+  `embassy-crypto-aes128-gcm`, `embassy-crypto-p256-ecdh` (P-256 key
+  exchange; pure-Rust `p256` crate, no dalek family). Drivers register
+  via unitrait linker symbols; a missing driver is a link error, not a
+  runtime surprise.
+- `embedded-alloc 0.7.0` (crates.io) — global allocator required by the
+  `rsa` crate (pulled in by `signature-rsa`).
+- Transitive: `rsa 0.10`, `rustls-webpki 0.103.16` (default-features =
+  false: no std, no alloc, no ring), `rustls-pki-types 1.14`, `der 0.8`
+  (the new embedded-tls enables der's `heapless` feature itself).
+- **Removed**: the direct `der` dependency workaround — it existed for
+  embedded-tls 0.18, which is no longer in the graph. Confirm with
+  `cargo tree` on the first authorized build.
+- `Cargo.lock` regeneration is pending the first authorized cargo
+  invocation (resolution cannot be run while dependency compilation is
+  paused); cargo will update it automatically on that build.
+
+## 4. Certificate verification guarantees
+
+Via `embedded_tls::webpki::CertVerifier<Aes128GcmSha256, SyncedClock,
+2048>` (CERT_SIZE 2048; the live Telegram leaf measures 1863 bytes DER,
+leaving renewal headroom):
+
+- Chain verification against the pinned Go Daddy Root G2
+  (`certs/telegram_root_ca.der`) with intermediate processing
+  (rustls-webpki builds paths through up to six intermediates;
+  embedded-tls accepts up to 16 chain entries).
+- RSA chain signatures (PKCS#1 v1.5 SHA-256/384/512) and RSA-PSS
+  CertificateVerify (SHA-256/384/512) — RFC 9846: PKCS#1 is refused for
+  CertificateVerify.
+- `KeyUsage::server_auth()` extended-key-usage validation.
+- notBefore/notAfter checked against the synchronized clock
+  (`UnixTime::since_unix_epoch`).
+- DNS identity: SNI `api.telegram.org` sent; SAN matching via
+  `verify_is_valid_for_subject_name` (RFC 9525; no CN fallback).
+- Fail-closed: every verification error aborts the handshake; the HTTP
+  layer is never reached. `TlsVerify::None`, `InsecureNoVerify`,
+  `InsecureIgnoreDates`, `NoClock` and CN fallback are not used anywhere.
+- No leaf-certificate pinning; the root CA pin is retained subject to
+  current-chain verification (re-verify the live chain before relying on
+  a rotation).
+
+## 5. Clock trust assumptions
+
+- After DHCP, `src/clock.rs` performs a **bounded SNTP sync** (up to 3
+  attempts, 10 s each) against a DNS-resolved NTP server, then maintains
+  Unix time from the Embassy monotonic clock for the rest of the boot.
+- `SyncedClock` implements `TlsClock::now() -> Option<u64>`: `None` until
+  synchronized. **TLS is refused before connecting when the clock is not
+  synchronized** (`src/tls.rs` checks first), because the upstream WebPKI
+  verifier skips date checks when `now()` returns `None`.
+- Response validation (`src/ntp.rs`, host-tested): server mode, stratum
+  1..=15, originate-timestamp echo match (off-path spoof resistance),
+  nonzero transmit timestamp, and plausibility bounds (year 2024..=2100).
+- **Limitation**: SNTP is unauthenticated UDP. An on-path attacker can
+  shift time within certificate validity windows; the plausibility bounds
+  limit but do not eliminate this. Authenticated time (NTS) or provisioned
+  time would be required for a stronger guarantee; for this device's threat
+  model (credential theft / impersonation of Telegram) the residual risk is
+  accepted and documented. This matches the MicroPython implementation,
+  which also uses unauthenticated SNTP (`ntptime`) and refuses to send
+  without a sync.
+
+## 6. Heap, stack and flash implications
+
+- Heap: `embedded-alloc` LLFF pool over a **statically reserved 32 KiB
+  array** in .bss (initial experimental budget per task; size to be
+  established by measurement). No linker-script changes: the array is part
+  of .bss, so the existing `__sheap`/`_stack_end` boundary symbols and the
+  M1 asserts remain correct automatically. Initialized at the top of
+  `main()` before any allocation can occur. Allocation failure behavior:
+  the `rsa` crate aborts on OOM (alloc error handler = default); treat any
+  handshake-time allocation failure as a failed connection (fail-closed).
+- Stack: the verifier carries an inline 2048-byte leaf-certificate buffer
+  and the handshake state lives on the task stack; peak stack usage during
+  handshakes must be measured on the first authorized build (pending).
+- Static: TLS record buffers unchanged (2 x 16,640 bytes); HTTP rx/body
+  buffers unchanged (4096 each).
+- Flash: RSA + SHA-2 + X25519 + AES-GCM software drivers add an estimated
+  tens of KiB; measure on the first authorized build (2 MiB flash region,
+  ample headroom expected).
+- Repeated connections: the verifier and connection are reconstructed per
+  connection; the heap pool is fixed-size, so leaks would surface as
+  allocation failures — to be checked with repeated-connection tests on
+  hardware (pending).
+
+## 7. Tests performed and actual results
+
+Executed (standalone, no dependency compilation):
+- `src/ntp.rs` pure logic: `rustc --test` host tests — packet
+  build/parse, originate-echo rejection, stratum rejection, epoch
+  conversion known-answer values, plausibility year bounds. (Results
+  recorded in the PR thread reply.)
+- Existing suites re-run: MicroPython main logic 65/65, microphone suite,
+  telegram_util 7/7, config_validate 13/13, py_compile, rustfmt
+  parse-check on all Rust sources.
+- Live server probes (openssl s_client, 2026-12-20): cipher
+  TLS_AES_128_GCM_SHA256 accepted; groups X25519 and P-256 accepted;
+  default negotiation X25519MLKEM768 + TLS_AES_256_GCM_SHA384; leaf
+  certificate 1863 bytes DER; chain all-RSA.
+
+Not executable while builds are paused: any test requiring the new
+dependency graph (WebPKI chain tests with test certificates, handshake
+tests, two-connection and post-failure-connection tests, no-replay tests
+at the TLS layer). The no-replay property is preserved structurally
+(single `send()` call, no retry loop) and covered at the HTTP layer by
+existing tests.
+
+## 8. Verification still pending
+
+1. First authorized `cargo build` (debug + release, thumbv8m.main-none-
+   eabihf): compile errors, `cargo tree -e features` driver/dependency
+   audit, Cargo.lock regeneration, der-workaround removal confirmation.
+2. Linker map inspection: flash growth, heap/stack/static boundaries,
+   unitrait driver symbols resolved (no duplicate HAL versions).
+3. Peak heap and stack measurement during handshakes; heap sizing
+   decision (32 KiB budget validation); repeated-connection leak check.
+4. Hardware: full HTTPS POST to api.telegram.org; negative tests (wrong
+   CA, wrong SAN, expired/not-yet-valid cert, unsynchronized clock) all
+   fail closed with zero application bytes sent; two sequential sends;
+   connection after a failed handshake; no automatic POST replay.
+5. Deterministic certificate tests (valid chain, untrusted root, wrong
+   SAN, CN-match/SAN-mismatch, expired, not-yet-valid, invalid
+   intermediate, unavailable clock, failed sync, handshake timeout) —
+   require the dependency graph; planned as host tests once builds resume.
+
+## 9. Remaining risks and limitations
+
+- **Not compile-verified**: all new code is source-level only until the
+  build hold lifts; API usage was verified by inspection against the
+  pinned revisions, not by the compiler.
+- Git-pinned dependencies track upstream development code; re-pin
+  deliberately when embedded-tls/embassy-crypto publish stable releases
+  with equivalent guarantees.
+- RSA-only signature schemes: if Telegram ever rotates to an ECDSA
+  certificate chain, `signature-p256` (plus its driver) must be enabled.
+- P-256-only key share: if Telegram ever drops P-256, add another
+  key-share feature (X25519 once the dalek-family investigation closes).
+- SNTP trust limitation (section 5).
+- The RNG driver bridge (`src/rng.rs`) relies on single-threaded access
+  to the TRNG static; safety argument documented in the module. The
+  upstream embassy-rp `embassy-crypto-rng` driver remains the preferred
+  long-term integration once the whole stack can move to a release that
+  contains it without forking cyw43-pio's HAL dependency.
+- Heap OOM behavior inside the `rsa` crate is an abort, not a recoverable
+  error; sizing must be validated by measurement.
