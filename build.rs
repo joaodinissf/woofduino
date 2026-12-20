@@ -15,17 +15,25 @@ mod telegram_util {
     include!("src/telegram_util.rs");
 }
 
-/// H3/M6: fail with a field-specific message that NEVER includes
-/// configuration values (credentials must not leak into build logs).
-fn fail(field: &str, problem: &str) -> ! {
-    panic!("config.toml invalid: field '{field}' {problem}");
+// Pure, dependency-free validation logic (host-testable standalone:
+// rustc --test config_validate.rs). Kept separate so it can be tested
+// without the toml crate.
+#[allow(dead_code)]
+mod config_validate {
+    include!("config_validate.rs");
 }
 
-fn get_str<'a>(config: &'a toml::Value, section: &str, key: &str) -> &'a str {
+/// Extract a string field. Ok(None) = key absent; Err = present but not a
+/// string. Diagnostics never include configuration values (H3).
+fn get_str<'a>(
+    config: &'a toml::Value,
+    section: &str,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
     match config.get(section).and_then(|s| s.get(key)) {
-        Some(toml::Value::String(s)) => s.as_str(),
-        Some(_) => fail(&format!("{section}.{key}"), "must be a string"),
-        None => fail(&format!("{section}.{key}"), "is missing"),
+        Some(toml::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("field '{section}.{key}' must be a string")),
+        None => Ok(None),
     }
 }
 
@@ -42,6 +50,7 @@ fn main() {
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rerun-if-changed=config.toml");
     println!("cargo:rerun-if-changed=src/telegram_util.rs");
+    println!("cargo:rerun-if-changed=config_validate.rs");
 
     let config_path = PathBuf::from("config.toml");
     if !config_path.exists() {
@@ -57,66 +66,80 @@ fn main() {
     // credentials. Report only the byte range and the core message.
     let config: toml::Value = match toml::from_str(&config_content) {
         Ok(c) => c,
-        Err(e) => {
-            match e.span() {
-                Some(span) => panic!(
-                    "config.toml parse error at bytes {}..{}: {}",
-                    span.start,
-                    span.end,
-                    e.message()
-                ),
-                None => panic!("config.toml parse error: {}", e.message()),
-            }
-        }
+        Err(e) => match e.span() {
+            Some(span) => panic!(
+                "config.toml parse error at bytes {}..{}: {}",
+                span.start,
+                span.end,
+                e.message()
+            ),
+            None => panic!("config.toml parse error: {}", e.message()),
+        },
     };
 
-    // M6: validate every field BEFORE generating constants, so misconfiguration
-    // produces a clear build error instead of unrelated compiler errors or
-    // runtime panics inside the CYW43 driver's fixed buffers.
-    let ssid = get_str(&config, "wifi", "ssid");
-    if ssid.is_empty() || ssid.len() > 32 {
-        fail("wifi.ssid", "must be 1-32 UTF-8 bytes (CYW43 limit)");
+    // M6: validate every field BEFORE generating constants, so
+    // misconfiguration produces a clear build error instead of unrelated
+    // compiler errors or runtime panics inside the CYW43 driver's fixed
+    // buffers. All diagnostics are sanitized (never echo values).
+    let field = |section: &str, key: &str| -> Option<String> {
+        match get_str(&config, section, key) {
+            Ok(v) => v.map(|s| s.to_string()),
+            Err(e) => panic!("config.toml invalid: {e}"),
+        }
+    };
+    let ssid = field("wifi", "ssid");
+    let password = field("wifi", "password");
+    let token = field("telegram", "bot_token");
+    let chat_id = field("telegram", "chat_id");
+    let message = field("telegram", "message");
+    if let Err(msg) = config_validate::validate_config_values(
+        ssid.as_deref(),
+        password.as_deref(),
+        token.as_deref(),
+        chat_id.as_deref(),
+        message.as_deref(),
+    ) {
+        panic!("config.toml invalid: {msg}");
     }
-    let password = get_str(&config, "wifi", "password");
-    if password.len() > 64 {
-        fail("wifi.password", "must be at most 64 bytes (CYW43 limit)");
-    }
-    let token = get_str(&config, "telegram", "bot_token");
-    if token.is_empty() || token.len() > 64 {
-        fail("telegram.bot_token", "must be 1-64 characters");
-    }
-    let chat_id = get_str(&config, "telegram", "chat_id");
-    if chat_id.is_empty() || chat_id.len() > 32 {
-        fail("telegram.chat_id", "must be 1-32 characters");
-    }
-    let message = get_str(&config, "telegram", "message");
-    // M3/M6: the JSON-escaped request body must fit the firmware's buffer
-    // (BODY_JSON_SIZE = 1024 in src/main.rs, incl. JSON overhead).
-    let body_len = 32 + telegram_util::json_escaped_len(chat_id) + telegram_util::json_escaped_len(message);
-    if body_len > 1024 {
-        fail(
-            "telegram.message",
-            "is too long once JSON-escaped for the 1024-byte request buffer",
-        );
-    }
-    // URL buffer check (URL_BUF_SIZE = 128 in src/main.rs).
-    if 28 + token.len() + 12 > 128 {
-        fail("telegram.bot_token", "is too long for the request URL buffer");
-    }
+    // Validation guarantees all fields are present.
+    let ssid = ssid.unwrap();
+    let password = password.unwrap();
+    let token = token.unwrap();
+    let chat_id = chat_id.unwrap();
+    let message = message.unwrap();
 
     // Generate config.rs with constants (values are escaped as Rust string
     // literals via {:?}; this file lands in OUT_DIR, which is gitignored —
     // see CONFIG_SETUP.md "Credential exposure outside Git").
     let mut config_rs = File::create(out.join("config.rs")).unwrap();
-    writeln!(config_rs, "// Auto-generated configuration from config.toml").unwrap();
+    writeln!(
+        config_rs,
+        "// Auto-generated configuration from config.toml"
+    )
+    .unwrap();
     writeln!(config_rs, "// DO NOT EDIT THIS FILE MANUALLY").unwrap();
     writeln!(config_rs, "// Contains credentials — treat as sensitive.").unwrap();
     writeln!(config_rs).unwrap();
     writeln!(config_rs, "pub const WIFI_SSID: &str = {:?};", ssid).unwrap();
     writeln!(config_rs, "pub const WIFI_PASSWORD: &str = {:?};", password).unwrap();
-    writeln!(config_rs, "pub const TELEGRAM_BOT_TOKEN: &str = {:?};", token).unwrap();
-    writeln!(config_rs, "pub const TELEGRAM_CHAT_ID: &str = {:?};", chat_id).unwrap();
-    writeln!(config_rs, "pub const TELEGRAM_MESSAGE: &str = {:?};", message).unwrap();
+    writeln!(
+        config_rs,
+        "pub const TELEGRAM_BOT_TOKEN: &str = {:?};",
+        token
+    )
+    .unwrap();
+    writeln!(
+        config_rs,
+        "pub const TELEGRAM_CHAT_ID: &str = {:?};",
+        chat_id
+    )
+    .unwrap();
+    writeln!(
+        config_rs,
+        "pub const TELEGRAM_MESSAGE: &str = {:?};",
+        message
+    )
+    .unwrap();
 
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
