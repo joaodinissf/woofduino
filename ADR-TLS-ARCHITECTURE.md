@@ -510,7 +510,30 @@ open.
   code 100..599) and whole-body UTF-8 validation (RFC 8259 §8.1) added;
   negative cases with multibyte positive controls.
 
-Commits: `90d7494` (B1+A4), `d710538` (A2), `6297032` (A5), this doc.
+Commits: `90d7494` (B1+A4), `d710538` (A2), `6297032` (A5), `0a4a2d3` (doc).
 All tests WRITTEN BUT NOT EXECUTED — build hold in effect; compilation
 and automated testing are planned to migrate to GitHub Actions on Linux
 (reviewer-owned). R1/C2/M2 remain open pending hardware validation.
+
+## 14. Round 7 — Strict RFC 3629 UTF-8 validation (A5 follow-up)
+
+The round-6 A5 fix used `body.decode("utf-8")` for whole-body UTF-8
+validation. The reviewer identified that MicroPython v1.29.0's decoder
+(`unicode_encoding_check`, py/unicode.c) only counts continuation bytes
+and omits the RFC 3629 §4 range restrictions — it accepts overlong forms
+(`C0 80`, `E0 80 80`, `F0 80 80 80`), surrogates (`ED A0 80`), values
+above U+10FFFF (`F4 90 80 80`) and `F5`-`F7` lead bytes. CPython's
+decoder is stricter, so host-only tests of `decode()` mask the gap.
+
+Fix: `_valid_utf8(data)` in `micropython/main.py` — a bounded, single-pass,
+constant-memory validator over the original bytes implementing the full
+RFC 3629 §4 table (shortest-form enforcement, surrogate exclusion,
+U+10FFFF cap, F5-FF rejection). `_strict_ok` now calls `_valid_utf8`
+instead of `body.decode("utf-8")`. No decoded copy is allocated.
+
+Regression tests: `test_a5_r7_utf8_validator_direct` exercises the
+validator directly (bypassing CPython's stricter decoder) with all
+RFC 3629 §4 boundary cases; `test_a5_r7_utf8_send_path` covers malformed
+UTF-8 in JSON keys and values through the full response-processing path.
+
+Commit: this round. Tests WRITTEN BUT NOT EXECUTED — build hold in effect.

@@ -965,17 +965,91 @@ class _StrictJson:
                 return False
 
 
+def _valid_utf8(data):
+    """Strict RFC 3629 §4 UTF-8 validator over the original bytes.
+    Single pass, constant auxiliary memory, no decoded copy allocated.
+    Returns True only when every sequence is a well-formed, shortest-form
+    UTF-8 encoding of a Unicode scalar value (no surrogates, max U+10FFFF).
+
+    A5 round 7: MicroPython v1.29.0's bytes.decode("utf-8") calls
+    unicode_encoding_check (py/unicode.c), which only counts continuation
+    bytes and omits the RFC 3629 §4 range restrictions — it accepts
+    overlong forms (C0 80, E0 80 80, F0 80 80 80), surrogates (ED A0 80),
+    values above U+10FFFF (F4 90 80 80) and F5-F7 lead bytes. CPython's
+    decoder is stricter, so a host-only test of decode() masks the gap.
+    This validator enforces the full RFC 3629 §4 table identically on
+    CPython and the target runtime.
+    """
+    n = len(data)
+    i = 0
+    while i < n:
+        c = data[i]
+        if c < 0x80:
+            # UTF8-1: %x00-7F
+            i += 1
+        elif c < 0xC2:
+            # Stray continuation (80-BF) or overlong lead (C0/C1).
+            return False
+        elif c < 0xE0:
+            # UTF8-2: %xC2-DF UTF8-tail
+            if i + 1 >= n or not 0x80 <= data[i + 1] <= 0xBF:
+                return False
+            i += 2
+        elif c < 0xF0:
+            # UTF8-3: three bytes total.
+            if i + 2 >= n:
+                return False
+            b1 = data[i + 1]
+            b2 = data[i + 2]
+            if c == 0xE0:
+                # Overlong guard: second byte must be A0-BF.
+                if not 0xA0 <= b1 <= 0xBF:
+                    return False
+            elif c == 0xED:
+                # Surrogate guard: second byte must be 80-9F.
+                if not 0x80 <= b1 <= 0x9F:
+                    return False
+            elif not 0x80 <= b1 <= 0xBF:
+                return False
+            if not 0x80 <= b2 <= 0xBF:
+                return False
+            i += 3
+        elif c < 0xF5:
+            # UTF8-4: %xF0-F4, four bytes total.
+            if i + 3 >= n:
+                return False
+            b1 = data[i + 1]
+            b2 = data[i + 2]
+            b3 = data[i + 3]
+            if c == 0xF0:
+                # Overlong guard: second byte must be 90-BF.
+                if not 0x90 <= b1 <= 0xBF:
+                    return False
+            elif c == 0xF4:
+                # U+10FFFF cap: second byte must be 80-8F.
+                if not 0x80 <= b1 <= 0x8F:
+                    return False
+            elif not 0x80 <= b1 <= 0xBF:
+                return False
+            if not 0x80 <= b2 <= 0xBF:
+                return False
+            if not 0x80 <= b3 <= 0xBF:
+                return False
+            i += 4
+        else:
+            # F5-FF lead bytes are not assigned in RFC 3629.
+            return False
+    return True
+
+
 def _strict_ok(body):
     """Strict Telegram reply classification (A5). Returns True (ok:true),
     False (ok:false) or None (malformed/ambiguous)."""
-    # A5 round 6 / RFC 8259 §8.1: the WHOLE body must be valid UTF-8.
+    # A5 / RFC 8259 §8.1: the WHOLE body must be valid UTF-8.
     # The byte-level parser below advances over high bytes inside strings
-    # without checking sequence structure, so validate up front.
-    # bytes.decode("utf-8") raises UnicodeError on invalid input — supported
-    # on the Pico rp2 port (strict error handling is the default).
-    try:
-        body.decode("utf-8")
-    except UnicodeError:
+    # without checking sequence structure, so validate up front with the
+    # strict RFC 3629 §4 validator (not the target runtime's decoder).
+    if not _valid_utf8(body):
         return None
     p = _StrictJson(body)
     p.ws()
