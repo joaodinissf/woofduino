@@ -103,10 +103,9 @@ pub async fn synchronize(stack: &Stack<'static>) -> Result<(), ClockError> {
 /// server echoes it in the originate field, which lets us reject responses
 /// that do not answer this exact query.
 async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), ClockError> {
-    let mut ts_bytes = [0u8; 8];
-    embassy_crypto::rng_fill_bytes(&mut ts_bytes);
-    let transmit_ts = u64::from_be_bytes(ts_bytes);
-    let query = ntp::build_query(transmit_ts);
+    let mut nonce = [0u8; 8];
+    embassy_crypto::rng_fill_bytes(&mut nonce);
+    let query = ntp::build_query(&nonce);
 
     with_timeout(ATTEMPT_TIMEOUT, async {
         socket
@@ -118,7 +117,7 @@ async fn try_once(socket: &mut UdpSocket<'_>, addr: IpAddress) -> Result<(), Clo
             .await
             .map_err(|_| ClockError::Socket)?;
         let sample =
-            ntp::parse_response(&buf[..n], transmit_ts).map_err(|_| ClockError::InvalidResponse)?;
+            ntp::parse_response(&buf[..n], &nonce).map_err(|_| ClockError::InvalidResponse)?;
         SYNC_UNIX_SECONDS.store(sample.unix_seconds, Ordering::Relaxed);
         SYNC_TICKS.store(Instant::now().ticks(), Ordering::Relaxed);
         SYNCHRONIZED.store(true, Ordering::Relaxed);
