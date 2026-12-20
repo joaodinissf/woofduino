@@ -806,6 +806,122 @@ def test_a5_r6_utf8_validation():
           main.send_telegram_message("123:ABC", "1", "hi") is True)
 
 
+def test_a5_r7_utf8_validator_direct():
+    # Direct tests of _valid_utf8 against the RFC 3629 §4 table.
+    # These bypass CPython's stricter decoder, which would otherwise
+    # conceal the gap with MicroPython v1.29.0's unicode_encoding_check
+    # (py/unicode.c) that only counts continuation bytes.
+    v = main._valid_utf8
+
+    # --- Invalid: overlong forms ---
+    check("A5-r7 C0 80 overlong rejected", not v(b"\xc0\x80"))
+    check("A5-r7 C1 BF overlong rejected", not v(b"\xc1\xbf"))
+    check("A5-r7 E0 80 80 overlong rejected", not v(b"\xe0\x80\x80"))
+    check("A5-r7 E0 9F BF overlong rejected", not v(b"\xe0\x9f\xbf"))
+    check("A5-r7 F0 80 80 80 overlong rejected", not v(b"\xf0\x80\x80\x80"))
+    check("A5-r7 F0 8F BF BF overlong rejected", not v(b"\xf0\x8f\xbf\xbf"))
+
+    # --- Invalid: surrogates (ED A0-BF second byte) ---
+    check("A5-r7 ED A0 80 surrogate rejected", not v(b"\xed\xa0\x80"))
+    check("A5-r7 ED BF BF surrogate rejected", not v(b"\xed\xbf\xbf"))
+
+    # --- Invalid: above U+10FFFF ---
+    check("A5-r7 F4 90 80 80 above U+10FFFF rejected", not v(b"\xf4\x90\x80\x80"))
+    check("A5-r7 F4 BF BF BF above U+10FFFF rejected", not v(b"\xf4\xbf\xbf\xbf"))
+
+    # --- Invalid: F5-FF lead bytes ---
+    check("A5-r7 F5 80 80 80 rejected", not v(b"\xf5\x80\x80\x80"))
+    check("A5-r7 F7 BF BF BF rejected", not v(b"\xf7\xbf\xbf\xbf"))
+    check("A5-r7 F8 rejected", not v(b"\xf8"))
+    check("A5-r7 FF rejected", not v(b"\xff"))
+
+    # --- Invalid: stray continuation bytes ---
+    check("A5-r7 stray 80 rejected", not v(b"\x80"))
+    check("A5-r7 stray BF rejected", not v(b"\xbf"))
+    check("A5-r7 ASCII then stray continuation", not v(b"a\x80"))
+
+    # --- Invalid: truncated sequences ---
+    check("A5-r7 truncated C2 rejected", not v(b"\xc2"))
+    check("A5-r7 truncated E2 82 rejected", not v(b"\xe2\x82"))
+    check("A5-r7 truncated F0 9F 92 rejected", not v(b"\xf0\x9f\x92"))
+    check("A5-r7 lead then ASCII (bad continuation)", not v(b"\xc2A"))
+    check("A5-r7 E2 then ASCII then tail", not v(b"\xe2A\x82"))
+
+    # --- Valid: boundary cases ---
+    check("A5-r7 empty valid", v(b""))
+    check("A5-r7 ASCII valid", v(b"hello"))
+    check("A5-r7 7F valid", v(b"\x7f"))
+    check("A5-r7 C2 80 (U+0080) lower 2-byte boundary", v(b"\xc2\x80"))
+    check("A5-r7 DF BF (U+07FF) upper 2-byte boundary", v(b"\xdf\xbf"))
+    check("A5-r7 E0 A0 80 (U+0800) lower 3-byte boundary", v(b"\xe0\xa0\x80"))
+    check("A5-r7 ED 9F BF (U+D7FF) pre-surrogate boundary", v(b"\xed\x9f\xbf"))
+    check("A5-r7 EE 80 80 (U+E000) post-surrogate boundary", v(b"\xee\x80\x80"))
+    check("A5-r7 EF BF BF (U+FFFF) upper 3-byte boundary", v(b"\xef\xbf\xbf"))
+    check("A5-r7 F0 90 80 80 (U+10000) lower 4-byte boundary", v(b"\xf0\x90\x80\x80"))
+    check("A5-r7 F4 8F BF BF (U+10FFFF) upper boundary", v(b"\xf4\x8f\xbf\xbf"))
+
+    # --- Valid: multilingual text and emoji ---
+    check("A5-r7 multilingual valid",
+          v("héllo wörld € 🐾 日本語 한국어 Привет".encode("utf-8")))
+    check("A5-r7 mixed ASCII and multibyte valid",
+          v(b"{\"ok\":true,\"text\":\"" + "héllo € 🐾".encode("utf-8") + b"\"}"))
+
+
+def test_a5_r7_utf8_send_path():
+    # Send-path tests: malformed UTF-8 inside JSON keys and values
+    # alongside an otherwise successful ok:true response. These exercise
+    # _strict_ok → _valid_utf8 through the full response-processing path.
+    # On CPython the old decode()-based check would also reject these,
+    # but on MicroPython v1.29.0 the runtime decoder accepts them — the
+    # direct validator tests above are the ones that catch the gap.
+
+    # Overlong C0 80 inside a string value.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"a\xc0\x80b"}')])
+    check("A5-r7 send path C0 80 in value rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Overlong E0 80 80 inside a key.
+    reset(reads=[_resp_with_body(b'{"ok":true,"k\xe0\x80\x80y":1}')])
+    check("A5-r7 send path E0 80 80 in key rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Surrogate ED A0 80 inside a value.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"\xed\xa0\x80"}')])
+    check("A5-r7 send path ED A0 80 surrogate rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Above U+10FFFF: F4 90 80 80 inside a value.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"\xf4\x90\x80\x80"}')])
+    check("A5-r7 send path F4 90 80 80 rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # F5 lead byte inside a key.
+    reset(reads=[_resp_with_body(b'{"ok":true,"\xf5\x80\x80\x80k":1}')])
+    check("A5-r7 send path F5 lead in key rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Truncated sequence at end of value.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"\xf0\x9f\x92"}')])
+    check("A5-r7 send path truncated 4-byte rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Stray continuation byte inside a value.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"a\x80b"}')])
+    check("A5-r7 send path stray continuation rejected",
+          main.send_telegram_message("123:ABC", "1", "hi") is False)
+
+    # Positive control: valid boundary F4 8F BF BF (U+10FFFF) accepted.
+    reset(reads=[_resp_with_body(b'{"ok":true,"s":"\xf4\x8f\xbf\xbf"}')])
+    check("A5-r7 send path U+10FFFF accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+    # Positive control: valid multilingual body accepted.
+    body = '{"ok":true,"result":{"text":"héllo € 🐾 日本語"}}'.encode("utf-8")
+    reset(reads=[_resp_with_body(body)])
+    check("A5-r7 send path multilingual accepted",
+          main.send_telegram_message("123:ABC", "1", "hi") is True)
+
+
 # ---------------------------------------------------------------------------
 # H2 round 3: enforceable deadline with elapsed-time assertions
 # ---------------------------------------------------------------------------
@@ -1233,6 +1349,8 @@ if __name__ == "__main__":
     test_a5_r6_duplicate_te_rejected()
     test_a5_r6_status_line_validation()
     test_a5_r6_utf8_validation()
+    test_a5_r7_utf8_validator_direct()
+    test_a5_r7_utf8_send_path()
     test_h2_late_final_read_rejected()
     test_h2_slow_dns_documented_phase()
     test_h2_stalled_peer()
