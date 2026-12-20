@@ -53,6 +53,10 @@ embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab", default-features = false, features = ["embassy-crypto-sha256", "embassy-crypto-hmac-sha256", "embassy-crypto-aes128-gcm", "embassy-crypto-p256-ecdh"] }
 # DNS + TCP connect are driven directly from src/tls.rs and src/clock.rs.
 embedded-nal-async = "0.9"
+# M7 round 4: named directly to distinguish ErrorKind::ConnectionAborted
+# inside reqwless::Error::Network when classifying body-read failures.
+# Already in the dependency graph via reqwless (0.7.1) — no lock change.
+embedded-io = "0.7"
 # The `rsa` crate (pulled in by embedded-tls' signature-rsa feature)
 # requires a global allocator; src/tls.rs initializes a bounded static heap.
 # P-256 key exchange uses the pure-Rust `p256` crate via the ecdh driver —

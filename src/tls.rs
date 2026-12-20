@@ -29,11 +29,15 @@ use embedded_tls::webpki::CertVerifier;
 use embedded_tls::{Aes128GcmSha256, Certificate, TlsConfig, TlsConnection, TlsContext, TlsError};
 use reqwless::client::HttpConnection;
 use reqwless::request::{Method, Request, RequestBuilder};
+use reqwless::response::BodyReader;
 use static_cell::ConstStaticCell;
 
 use crate::clock::{self, SyncedClock};
 use crate::config;
-use crate::telegram_util::{Buf, TelegramReply, json_escape_into, telegram_reply};
+use crate::telegram_util::{
+    BodyReadErrorKind, BodyReadFailure, Buf, Framing, TelegramReply, classify_body_read_failure,
+    json_escape_into, telegram_reply,
+};
 
 const TELEGRAM_HOST: &str = "api.telegram.org";
 /// H2: bound the complete HTTPS operation. A timeout after the POST was
@@ -118,6 +122,12 @@ pub enum TelegramError {
     /// The response was framed but the payload was not valid, trustworthy
     /// JSON (M7).
     Malformed,
+    /// Chunked body read failed with BufferTooSmall, which reqwless 0.14
+    /// returns both for genuine capacity exhaustion and for a peer that
+    /// truncated mid-chunk-data; the public API cannot distinguish the two
+    /// (M7 round 4, see telegram_util.rs). Delivery of the POST is
+    /// UNCERTAIN — never auto-retry.
+    CapacityOrIncomplete,
     Rejected,
     Transport,
     Encode,
@@ -129,14 +139,10 @@ pub enum TelegramError {
     Tls,
 }
 
-/// M7: classify reqwless errors so genuinely different failures stay
-/// distinguishable — reqwless 0.14's read_to_end collapses premature EOF
-/// and capacity exhaustion into the same BufferTooSmall error.
-/// `buffer_too_small_means_capacity` selects the BufferTooSmall mapping:
-/// true when the buffer was filled to capacity (genuine exhaustion), false
-/// when capacity exhaustion was made impossible by construction (buffer
-/// sliced to the pre-checked content length) and BufferTooSmall therefore
-/// means the peer closed early.
+/// M7: classify reqwless errors from the HEADER phase (conn.send) so
+/// genuinely different failures stay distinguishable. BufferTooSmall here
+/// means the header receive buffer filled before the headers completed —
+/// genuine capacity exhaustion.
 fn classify_reqwless_error(
     e: reqwless::Error,
     buffer_too_small_means_capacity: bool,
@@ -152,6 +158,31 @@ fn classify_reqwless_error(
         reqwless::Error::ConnectionAborted => TelegramError::Incomplete,
         reqwless::Error::Codec => TelegramError::Malformed,
         _ => TelegramError::Transport,
+    }
+}
+
+/// M7 round 4: map a BODY-read error through the honest classification
+/// table in telegram_util.rs. The framing is determined from reqwless's
+/// public `BodyReader` enum before reading; chunked + BufferTooSmall is
+/// genuinely ambiguous (capacity exhaustion vs mid-chunk truncation) and
+/// is reported as CapacityOrIncomplete rather than guessed.
+fn map_body_read_error(framing: Framing, e: reqwless::Error) -> TelegramError {
+    let kind = match &e {
+        reqwless::Error::BufferTooSmall => BodyReadErrorKind::BufferTooSmall,
+        reqwless::Error::ConnectionAborted => BodyReadErrorKind::ConnectionAborted,
+        reqwless::Error::Network(k) if *k == embedded_io::ErrorKind::ConnectionAborted => {
+            BodyReadErrorKind::NetworkConnectionAborted
+        }
+        reqwless::Error::Network(_) => BodyReadErrorKind::Network,
+        reqwless::Error::Codec => BodyReadErrorKind::Codec,
+        _ => BodyReadErrorKind::Other,
+    };
+    match classify_body_read_failure(framing, kind) {
+        BodyReadFailure::Capacity => TelegramError::Capacity,
+        BodyReadFailure::Incomplete => TelegramError::Incomplete,
+        BodyReadFailure::Malformed => TelegramError::Malformed,
+        BodyReadFailure::Transport => TelegramError::Transport,
+        BodyReadFailure::CapacityOrIncomplete => TelegramError::CapacityOrIncomplete,
     }
 }
 
@@ -279,26 +310,32 @@ pub async fn send_telegram_message(
             }
         }
 
-        // M7: reqwless 0.14's read_to_end returns BufferTooSmall both for a
-        // genuinely oversized body AND for a fixed-length body that hits raw
-        // EOF early. Slicing the buffer to the announced length makes
-        // capacity exhaustion impossible in the fixed-length case (the
-        // length was pre-checked above), so BufferTooSmall there can only
-        // mean a TRUNCATED response — classified Incomplete, with delivery
-        // uncertain and no automatic POST retry.
+        // M7 round 4: determine the framing from reqwless's public
+        // BodyReader enum BEFORE reading, then classify body-read errors
+        // through the honest table in telegram_util.rs. For fixed-length
+        // bodies the buffer is sliced to the pre-checked content length, so
+        // capacity exhaustion is impossible by construction and
+        // BufferTooSmall means a TRUNCATED response (Incomplete). For
+        // close-delimited bodies the library's one-byte probe makes
+        // BufferTooSmall unambiguous (Capacity). For chunked bodies
+        // BufferTooSmall is genuinely ambiguous — full buffer vs EOF
+        // mid-chunk-data — and is reported as CapacityOrIncomplete.
+        // Delivery is uncertain on any incomplete read: never auto-retry.
+        let mut reader = response.body().reader();
+        let framing = match &reader {
+            BodyReader::FixedLength(_) | BodyReader::Empty => Framing::FixedLength,
+            BodyReader::Chunked(_) => Framing::Chunked,
+            BodyReader::ToEnd(_) => Framing::CloseDelimited,
+        };
         let body_len = match expected {
-            Some(len) => response
-                .body()
-                .reader()
+            Some(len) => reader
                 .read_to_end(&mut (**body_buf)[..len])
                 .await
-                .map_err(|e| classify_reqwless_error(e, false))?,
-            None => response
-                .body()
-                .reader()
+                .map_err(|e| map_body_read_error(framing, e))?,
+            None => reader
                 .read_to_end(&mut **body_buf)
                 .await
-                .map_err(|e| classify_reqwless_error(e, true))?,
+                .map_err(|e| map_body_read_error(framing, e))?,
         };
         let body_str =
             core::str::from_utf8(&body_buf[..body_len]).map_err(|_| TelegramError::Malformed)?;

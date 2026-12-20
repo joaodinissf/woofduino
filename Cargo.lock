@@ -2987,6 +2987,7 @@ dependencies = [
  "embassy-rp",
  "embassy-time",
  "embedded-alloc",
+ "embedded-io 0.7.1",
  "embedded-nal-async",
  "embedded-tls 0.19.0",
  "panic-probe",
