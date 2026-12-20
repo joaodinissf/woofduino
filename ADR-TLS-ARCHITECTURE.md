@@ -126,8 +126,14 @@ leaving renewal headroom):
   Unix time from the Embassy monotonic clock for the rest of the boot.
 - `SyncedClock` implements `TlsClock::now() -> Option<u64>`: `None` until
   synchronized. **TLS is refused before connecting when the clock is not
-  synchronized** (`src/tls.rs` checks first), because the upstream WebPKI
-  verifier skips date checks when `now()` returns `None`.
+  synchronized** (`src/tls.rs` checks first), because when `now()` returns
+  `None` the upstream WebPKI verifier degrades date checking: it
+  substitutes the presented chain's latest notBefore as "now", which makes
+  notBefore checks vacuous (a not-yet-valid certificate would be accepted
+  at verifier level). This behavior is demonstrated empirically by the
+  host test suite (`host-tests/tls-cert-tests`), which is also why the
+  application-level gate (`src/tls_gate.rs`) is mandatory rather than
+  optional.
 - Response validation (`src/ntp.rs`, host-tested): server mode, stratum
   1..=15, originate-timestamp echo match (off-path spoof resistance),
   nonzero transmit timestamp, and plausibility bounds (year 2024..=2100).
@@ -165,25 +171,47 @@ leaving renewal headroom):
 
 ## 7. Tests performed and actual results
 
-Executed (standalone, no dependency compilation):
-- `src/ntp.rs` pure logic: `rustc --test` host tests — packet
-  build/parse, originate-echo rejection, stratum rejection, epoch
-  conversion known-answer values, plausibility year bounds. (Results
-  recorded in the PR thread reply.)
-- Existing suites re-run: MicroPython main logic 65/65, microphone suite,
-  telegram_util 7/7, config_validate 13/13, py_compile, rustfmt
-  parse-check on all Rust sources.
+Executed (host-side, deterministic — no network, credentials, NTP or
+host-date dependence):
+
+- **Deterministic TLS certificate verification suite**
+  (`host-tests/tls-cert-tests`, 35/35 passing): drives the actual
+  production verifier (`embedded_tls::webpki::CertVerifier` at the
+  pinned revision, same `CERT_SIZE` and cipher suite as `src/tls.rs`)
+  through its public `TlsVerifier` methods with synthetic RSA fixtures
+  (fixed dates, RFC 2606 hostnames) and an injectable clock. Coverage:
+  valid chain, SAN-over-CN, representative timestamps,
+  success-after-failure; untrusted and wrong roots, missing
+  intermediate, tampered and truncated certificates, wrong SAN,
+  CN-match with SAN-mismatch and with no SAN (no CN fallback), expired
+  and not-yet-valid leaf and intermediate, clientAuth-only EKU,
+  CA:FALSE issuer, pathLen violation, CA-as-end-entity, missing
+  hostname, validity boundary semantics; CertificateVerify
+  tampered/wrong-key/unsupported-scheme/RSA-PKCS1 cases; and the
+  clock-trust pair proving the verifier's None-clock behavior
+  (latest-notBefore substitution — notBefore checks become vacuous)
+  versus the application-level gate (`src/tls_gate.rs`, included via
+  `#[path]`). See `host-tests/tls-cert-tests/README.md` for the full
+  matrix, fixture provenance and the documented integration gaps.
+- Standalone `rustc --test` suites: `src/ntp.rs` 22/22,
+  `src/telegram_util.rs` 12/12, `config_validate.rs` 18/18,
+  `src/tls_gate.rs` 2/2.
+- MicroPython host suites: main logic 69/69, microphone 23/23.
 - Live server probes (openssl s_client, 2026-12-20): cipher
   TLS_AES_128_GCM_SHA256 accepted; groups X25519 and P-256 accepted;
   default negotiation X25519MLKEM768 + TLS_AES_256_GCM_SHA384; leaf
   certificate 1863 bytes DER; chain all-RSA.
-
-Not executable while builds are paused: any test requiring the new
-dependency graph (WebPKI chain tests with test certificates, handshake
-tests, two-connection and post-failure-connection tests, no-replay tests
-at the TLS layer). The no-replay property is preserved structurally
-(single `send()` call, no retry loop) and covered at the HTTP layer by
-existing tests.
+- ARM firmware builds re-verified after the gate extraction (both
+  profiles, `--locked --offline`, fresh isolated target dir, Kaspersky
+  enabled, no detections): debug 45.75 s, release 46.08 s, zero
+  errors; release sizes identical to section 8 (text 766,764 B +
+  data 56 B, BSS 105,904 B); 16 unique `_embassy_crypto_*` driver
+  symbols, no duplicates; zero dalek artifacts; production trust
+  anchor unchanged.
+- rustfmt parse-check on all Rust sources. Note: rustfmt 1.100.1's
+  default import ordering (case-insensitive) differs from the repo's
+  committed ASCII ordering, so committed import blocks are preserved
+  as-is; all new files are rustfmt-formatted.
 
 ## 8. Verification status (updated after the authorized builds, `a8b1ce1`)
 
@@ -223,10 +251,10 @@ credential-free panic messages and file paths).
    fail closed with zero application bytes sent; two sequential sends;
    connection after a failed handshake; no automatic POST replay;
    actual SNTP sync and certificate date accept/reject behavior.
-3. Deterministic certificate tests (valid chain, untrusted root, wrong
-   SAN, CN-match/SAN-mismatch, expired, not-yet-valid, invalid
-   intermediate, unavailable clock, failed sync, handshake timeout) —
-   now unblocked by the successful builds; planned as host tests.
+3. Deterministic certificate tests — DONE (section 7): the host-side
+   suite now exercises the real production verifier across the full
+   certificate matrix; the remaining certificate evidence is the
+   on-hardware negative tests in item 2.
 4. M2: physical cold-boot validation of the cyw43-pio single-DMA-channel
    caveat (unchanged).
 

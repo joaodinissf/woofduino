@@ -1,0 +1,19 @@
+# Host-side test crate: build for the HOST, not for the firmware target.
+#
+# cargo merges configuration files from the working directory upward, so
+# without this file the test crate would inherit the repository root
+# .cargo/config.toml `[build] target = "thumbv8m.main-none-eabihf"` and
+# try to compile the tests for the bare-metal ARM target.
+#
+# The parent config's optional include of the developer's
+# .cargo/config.local.toml may still apply its [env] entries (e.g.
+# DEFMT_LOG); that is harmless here — this crate's graph contains no
+# defmt crates — and its picotool runner only affects `cargo run` for
+# the ARM target, which this crate never uses.
+#
+# On a non-Windows host, override with:
+#   cargo test --config 'build.target="<your-host-triple>"' --offline
+# or set CARGO_BUILD_TARGET to your host triple.
+
+[build]
+target = "x86_64-pc-windows-msvc"

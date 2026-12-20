@@ -1,0 +1,93 @@
+[package]
+name = "tls-cert-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Deterministic host-side tests for the WoofDuino production TLS certificate verification path (R1/C2 evidence). TEST ONLY."
+
+# Standalone host-side test crate. NOT part of the firmware build: the
+# firmware root package has no [workspace] section and no dependency on
+# this crate, so `cargo build` at the repo root never compiles it, and
+# this crate's dependency graph cannot contaminate the firmware graph
+# (verified with `cargo tree` at the repo root).
+#
+# Every dependency is either the exact production pin or a crate already
+# in the firmware graph and local cargo cache — no new downloads and no
+# dalek-family crates (curve25519-dalek, curve25519-dalek-derive,
+# ed25519-dalek, x25519 are absent; verified with `cargo tree` here too).
+
+# All dependencies are dev-dependencies: only the test target uses them
+# (the lib target is an empty placeholder), which also keeps cargo's
+# unused-dependency lint quiet.
+
+[dev-dependencies]
+# Exact production pin (see firmware Cargo.toml), minus the `defmt`
+# feature: defmt only changes logging statements, never verification
+# logic, and a host test binary has no defmt global logger to link
+# against. The webpki feature pulls rustls-webpki 0.103.16 with
+# default-features = false (pure Rust, no ring/aws-lc), exactly as in
+# the firmware build.
+embedded-tls = { git = "https://github.com/embassy-rs/embedded-tls", rev = "b976b3cc59d40db5e69205a442ea007335e4f48e", default-features = false, features = ["webpki", "signature-rsa", "key-share-p256"] }
+
+# Registers the SHA-256 embassy-crypto driver (unitrait linker symbols)
+# so the handshake transcript hasher works on the host. Same pin and
+# mechanism as the firmware (src/main.rs does `use ... as _;` too).
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab", default-features = false, features = ["embassy-crypto-sha256"] }
+
+# Host-link support, mirroring embedded-tls's own dev-dependencies.
+#
+# On MSVC the linker includes a whole codegen-unit object when any symbol
+# from it is needed, so embassy-crypto's driver module object drags in
+# references to EVERY unitrait driver symbol (md5, sha1, aes, chacha,
+# p384, ...), not just the sha256 one the tests use. The firmware target
+# never sees this because rust-lld --gc-sections discards the
+# unreferenced impls.
+#
+# embassy-crypto-stub provides dependency-free panicking (`unreachable!()`)
+# implementations for every driver EXCEPT sha256 (registered for real by
+# embassy-crypto-rustcrypto above; a duplicate registration would be a
+# duplicate-symbol link error). None of these stubs is ever called: the
+# certificate verification path only exercises the real sha256 driver
+# (transcript hash) and the pure-Rust rsa/rustls-webpki crates. The stub
+# features are empty cfgs — they pull in no crypto crates, so no dalek
+# family crate enters this graph (verified with `cargo tree`).
+embassy-crypto-stub = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab", features = [
+    "embassy-crypto-md5", "embassy-crypto-sha1", "embassy-crypto-sha224",
+    "embassy-crypto-sha384", "embassy-crypto-sha512", "embassy-crypto-sha512-224", "embassy-crypto-sha512-256",
+    "embassy-crypto-sha3-224", "embassy-crypto-sha3-256", "embassy-crypto-sha3-384", "embassy-crypto-sha3-512",
+    "embassy-crypto-hmac-sha1", "embassy-crypto-hmac-sha224", "embassy-crypto-hmac-sha256", "embassy-crypto-hmac-sha384",
+    "embassy-crypto-hmac-sha512", "embassy-crypto-hmac-sha512-224", "embassy-crypto-hmac-sha512-256",
+    "embassy-crypto-hmac-sha3-224", "embassy-crypto-hmac-sha3-256", "embassy-crypto-hmac-sha3-384", "embassy-crypto-hmac-sha3-512",
+    "embassy-crypto-shake128", "embassy-crypto-shake256", "embassy-crypto-poly1305",
+    "embassy-crypto-aes128-ecb", "embassy-crypto-aes128-cbc", "embassy-crypto-aes128-ctr",
+    "embassy-crypto-aes128-gcm", "embassy-crypto-aes128-ccm", "embassy-crypto-aes128-cmac",
+    "embassy-crypto-aes256-ecb", "embassy-crypto-aes256-cbc", "embassy-crypto-aes256-ctr",
+    "embassy-crypto-aes256-gcm", "embassy-crypto-aes256-ccm", "embassy-crypto-aes256-cmac",
+    "embassy-crypto-p256-arith", "embassy-crypto-p256-ecdh", "embassy-crypto-p256-ecdsa",
+    "embassy-crypto-p384-arith", "embassy-crypto-p384-ecdh", "embassy-crypto-p384-ecdsa",
+    "embassy-crypto-chacha8", "embassy-crypto-chacha12", "embassy-crypto-chacha20",
+    "embassy-crypto-chacha8-poly1305", "embassy-crypto-chacha12-poly1305",
+    "embassy-crypto-chacha20-poly1305", "embassy-crypto-chacha20-djb",
+    "embassy-crypto-x25519", "embassy-crypto-ed25519", "embassy-crypto-ml-kem-768",
+] }
+
+# Registers a real OS-backed RNG driver (getrandom 0.4, already in the
+# local cargo cache) for the `_embassy_crypto_rng_fill_bytes` unitrait
+# symbol, which embassy-crypto's driver object also references. Same
+# crate embedded-tls's own host tests use. Not exercised by the
+# certificate tests (no key exchange is performed), but keeps the door
+# open for a future loopback handshake test.
+embassy-crypto-rand = { git = "https://github.com/embassy-rs/embassy", rev = "443643e3291cad2b46d536b708bc2fc8fe2b17ab" }
+
+# Test-time TLS 1.3 CertificateVerify signing with the fixture leaf
+# keys. Already in the firmware dependency graph (embedded-tls
+# signature-rsa uses rsa 0.10); sha2 comes re-exported through rsa.
+# default-features is off so the `getrandom` feature (and thus the
+# getrandom crate) is NOT pulled in: signatures are produced with
+# `sign_with_rng` and a deterministic test RNG instead, which also
+# makes the signatures byte-for-byte reproducible.
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
+
+# For the deterministic test RNG used with rsa's sign_with_rng.
+# Already in the firmware graph (via rsa); no new downloads.
+rand_core = "0.10"
